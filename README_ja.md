@@ -94,7 +94,7 @@ ShinseiFlow には、申請フォーム、フロントエンド表示ラベル�
 
 また、WordPress 標準の翻訳システムに対応できるよう国際化（i18n）されています。
 
-`.po` や `.mo` などの翻訳ファイルは、プラグインパッケージには同梱していません。WordPress.org で公開された後は、WordPress のインターフェース翻訳を [translate.wordpress.org](https://translate.wordpress.org/) を通じて管理・配布できます。
+`.po` や `.mo` などの翻訳ファイルは、プラグインパッケージには同梱していません。WordPress のインターフェース翻訳は、[translate.wordpress.org](https://translate.wordpress.org/) を通じて管理・配布されます。
 
 ## オプションの外部サービス
 
@@ -120,10 +120,16 @@ OpenAI および Google Gemini に対応しています。AI 翻訳は管理者�
 
 https://labs.tungchi.jp/shinseiflow/
 
+## WordPress.org
+
+最新の安定版は WordPress.org Plugin Directory からダウンロードできます。
+
+https://wordpress.org/plugins/shinseiflow-application-review/
+
 ## プロジェクト状況
 
 - 現在のバージョン：**0.4.3.48**
-- WordPress.org Plugin Directory への掲載審査中
+- [WordPress.org Plugin Directory](https://wordpress.org/plugins/shinseiflow-application-review/) で正式公開
 - WordPress 6.5 以降に対応
 - WordPress 7.1 で動作確認済み
 - WordPress.org のコミュニティ翻訳に対応できる国際化済み構成
@@ -131,7 +137,7 @@ https://labs.tungchi.jp/shinseiflow/
 - オプションの Cloudflare Turnstile 連携に対応
 - 設定可能な内容に対するオプションの AI 翻訳支援に対応
 
-ShinseiFlow は現在も継続的に開発されています。WordPress.org の審査が完了するまでは、GitHub が最新の開発版および審査候補版のソースとなります。
+最新の安定版は WordPress.org Plugin Directory から入手できます。GitHub は、ソースコード、開発、不具合報告、プロジェクトドキュメントの管理に使用しています。
 
 ## 開発方針
 
