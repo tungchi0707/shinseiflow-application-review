@@ -94,7 +94,7 @@ ShinseiFlow 內建自己的多語言設定機制，可針對申請表單、前�
 
 此外，外掛本身也已依照 WordPress 標準翻譯機制完成國際化（i18n）。
 
-外掛套件不再直接內含 `.po`、`.mo` 等翻譯檔案。正式發布於 WordPress.org 後，WordPress 介面翻譯可透過 [translate.wordpress.org](https://translate.wordpress.org/) 由社群協作、管理與配送。
+外掛套件不直接內含 `.po`、`.mo` 等翻譯檔案。WordPress 介面翻譯可透過 [translate.wordpress.org](https://translate.wordpress.org/) 由社群協作、管理與配送。
 
 ## 選用的外部服務
 
@@ -120,10 +120,16 @@ ShinseiFlow 可在管理員明確設定後，選擇性地與外部服務整合�
 
 https://labs.tungchi.jp/shinseiflow/
 
+## WordPress.org
+
+可從 WordPress.org Plugin Directory 下載最新穩定版本：
+
+https://wordpress.org/plugins/shinseiflow-application-review/
+
 ## 專案狀態
 
 - 目前版本：**0.4.3.48**
-- 目前正在進行 WordPress.org Plugin Directory 上架審查
+- 已正式發布於 [WordPress.org Plugin Directory](https://wordpress.org/plugins/shinseiflow-application-review/)
 - 支援 WordPress 6.5 以上版本
 - 已於 WordPress 7.1 完成測試
 - 已完成 WordPress 國際化，可支援 WordPress.org 社群翻譯
@@ -131,7 +137,7 @@ https://labs.tungchi.jp/shinseiflow/
 - 提供選用的 Cloudflare Turnstile 整合
 - 提供可設定內容的選用 AI 輔助翻譯
 
-ShinseiFlow 目前仍持續開發中。在 WordPress.org 審查完成之前，GitHub 將作為最新開發版本與送審候選版本的原始碼來源。
+最新穩定版本可由 WordPress.org Plugin Directory 取得。GitHub 則用於原始碼、開發、問題回報與專案文件管理。
 
 ## 開發理念
 
