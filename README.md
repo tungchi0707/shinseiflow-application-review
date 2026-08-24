@@ -91,7 +91,7 @@ ShinseiFlow includes its own multilingual configuration system for application f
 
 The plugin is also internationalized for the standard WordPress translation system.
 
-Translation files such as `.po` and `.mo` are not bundled with the plugin package. When the plugin is published on WordPress.org, WordPress interface translations can be managed and distributed through [translate.wordpress.org](https://translate.wordpress.org/).
+Translation files such as `.po` and `.mo` are not bundled with the plugin package. WordPress interface translations are managed and distributed through [translate.wordpress.org](https://translate.wordpress.org/).
 
 ## Optional External Services
 
@@ -117,10 +117,16 @@ Project website, documentation, support information, and issue reporting:
 
 https://labs.tungchi.jp/shinseiflow/
 
+## WordPress.org
+
+Download the latest stable release from the WordPress.org Plugin Directory:
+
+https://wordpress.org/plugins/shinseiflow-application-review/
+
 ## Project Status
 
 - Current version: **0.4.3.48**
-- Currently under review for inclusion in the WordPress.org Plugin Directory
+- Published on the [WordPress.org Plugin Directory](https://wordpress.org/plugins/shinseiflow-application-review/)
 - Compatible with WordPress 6.5 and later
 - Tested with WordPress 7.1
 - Internationalization-ready for WordPress.org community translations
@@ -128,7 +134,7 @@ https://labs.tungchi.jp/shinseiflow/
 - Optional Cloudflare Turnstile integration available
 - Optional AI-assisted translation available for configurable content
 
-ShinseiFlow is under active development. Until the WordPress.org review process is complete, GitHub represents the latest development and review-candidate source.
+The latest stable release is available from the WordPress.org Plugin Directory. GitHub is used for source code, development, issue tracking, and project documentation.
 
 ## Development Philosophy
 
