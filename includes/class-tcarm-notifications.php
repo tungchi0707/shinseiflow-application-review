@@ -288,16 +288,39 @@ trait TCARM_Notifications_Trait {
         exit;
     }
 
+    private function send_applicant_verification_email($item, $ticket, $lang) {
+        $url = $this->applicant_page_url('status', $lang);
+        if (wp_parse_url($url, PHP_URL_SCHEME) !== 'https') {
+            return false;
+        }
+        $url = add_query_arg('tcarm_verify', $ticket, $url);
+        $body = str_replace('{verification_url}', esc_url_raw($url), $this->access_text('email_body', $lang));
+        // Never copy authentication secrets to administrators, CC or BCC recipients.
+        $headers = array();
+        $settings = self::get_settings();
+        $from = !empty($settings['from_email']) ? sanitize_email($settings['from_email']) : '';
+        if ($from && is_email($from)) {
+            $headers[] = 'From: ' . $this->sanitize_mail_header_text($settings['from_name']) . ' <' . $from . '>';
+        }
+        return $this->send_tcarm_mail($item->contact_email, $this->sanitize_mail_header_text($this->access_text('email_subject', $lang)), $body, $headers);
+    }
+
     private function send_template_email($to, $template_key, $item, $admin = false) {
+        $this->attachment_context($item ? (int) $item->id : 0);
         $settings = self::get_settings();
         $subject_key = 'email_subject_' . $template_key;
         $body_key = 'email_body_' . $template_key;
         $subject = isset($settings[$subject_key]) ? $settings[$subject_key] : '';
         $body = isset($settings[$body_key]) ? $settings[$body_key] : '';
         $status_url = $this->get_frontend_page_url('status');
-        $lookup_token = $item ? $this->create_lookup_token($item) : '';
-        $view_url = ($item && $lookup_token) ? $this->build_frontend_url('view', $item->application_code, $lookup_token) : $this->get_frontend_page_url('view');
-        $edit_url = ($item && $lookup_token) ? $this->build_frontend_url('edit', $item->application_code, $lookup_token) : $this->get_frontend_page_url('edit');
+        // Existing placeholders remain, but mail links cannot grant unverified access.
+        $view_url = $this->applicant_page_url('view');
+        $edit_url = $this->applicant_page_url('edit');
+        if ($item) {
+            $status_url = add_query_arg('tcarm_app', (int) $item->id, $status_url);
+            $view_url = add_query_arg('tcarm_app', (int) $item->id, $view_url);
+            $edit_url = add_query_arg('tcarm_app', (int) $item->id, $edit_url);
+        }
         $admin_url = ($item && !empty($item->id)) ? admin_url('admin.php?page=tcarm_applications&action=view&id=' . absint($item->id)) : admin_url('admin.php?page=tcarm_applications');
         $replacements = array(
             '{application_code}' => $item->application_code,

@@ -2,7 +2,7 @@
 /**
  * Plugin Name: ShinseiFlow – Application Review & Approval Workflow
  * Description: Create application forms, review submissions, manage approval workflows, and notify applicants from WordPress.
- * Version: 0.4.3.48
+ * Version: 0.4.3.72
  * Requires at least: 6.5
  * Requires PHP: 8.0
  * Author: Casper Yeh
@@ -29,6 +29,13 @@ require_once TCARM_PLUGIN_DIR . 'includes/class-tcarm-ai-translation.php';
 require_once TCARM_PLUGIN_DIR . 'includes/class-tcarm-application-number.php';
 require_once TCARM_PLUGIN_DIR . 'includes/class-tcarm-application-history.php';
 require_once TCARM_PLUGIN_DIR . 'includes/class-tcarm-shortcodes.php';
+require_once TCARM_PLUGIN_DIR . 'includes/class-tcarm-submissions.php';
+require_once TCARM_PLUGIN_DIR . 'includes/class-tcarm-applicant-access.php';
+require_once TCARM_PLUGIN_DIR . 'includes/class-tcarm-attachment-records.php';
+require_once TCARM_PLUGIN_DIR . 'includes/class-tcarm-attachment-crypto.php';
+require_once TCARM_PLUGIN_DIR . 'includes/class-tcarm-attachment-storage.php';
+require_once TCARM_PLUGIN_DIR . 'includes/class-tcarm-attachment-security.php';
+require_once TCARM_PLUGIN_DIR . 'includes/class-tcarm-attachment-maintenance.php';
 require_once TCARM_PLUGIN_DIR . 'includes/class-tcarm-applications.php';
 require_once TCARM_PLUGIN_DIR . 'includes/class-tcarm-notifications.php';
 require_once TCARM_PLUGIN_DIR . 'includes/admin-pages/page-dashboard.php';
@@ -43,7 +50,7 @@ require_once TCARM_PLUGIN_DIR . 'includes/admin-pages/page-application-detail.ph
 require_once TCARM_PLUGIN_DIR . 'includes/admin-pages/page-about.php';
 
 final class TCARM_Plugin {
-    const VERSION = '0.4.3.48';
+    const VERSION = '0.4.3.72';
     const DB_VERSION = '0.1.61';
     const CAPABILITY = 'manage_tcarm_applications';
     const OPTION_SETTINGS = 'tcarm_settings';
@@ -70,6 +77,11 @@ final class TCARM_Plugin {
     use TCARM_Application_Number_Trait;
     use TCARM_Application_History_Trait;
     use TCARM_Shortcodes_Trait;
+    use TCARM_Submissions_Trait;
+    use TCARM_Applicant_Access_Trait;
+    use TCARM_Attachment_Records_Trait;
+    use TCARM_Attachment_Security_Trait;
+    use TCARM_Attachment_Maintenance_Trait;
     use TCARM_Applications_Trait;
     use TCARM_Notifications_Trait;
     use TCARM_Admin_Page_Dashboard_Trait;
@@ -91,13 +103,28 @@ final class TCARM_Plugin {
     }
 
     private function __construct() {
+        add_action('init', array($this, 'initialize_attachment_http_protection'), 0);
+        add_action('init', array($this, 'schedule_applicant_access_cleanup'));
+        add_action('tcarm_cleanup_applicant_access', array($this, 'cleanup_applicant_access'));
+        add_action('tcarm_cleanup_applicant_access', array($this, 'cleanup_general_rate_limits'));
+        add_action('tcarm_cleanup_frontend_submit_error', array($this, 'cleanup_frontend_submit_error'));
+        add_action('tcarm_cleanup_submission_receipt', array($this, 'cleanup_submission_receipt'));
+        add_action('template_redirect', array($this, 'prepare_submission_result'), -4);
+        add_action('template_redirect', array($this, 'prepare_frontend_submit_error'), -4);
+        add_action('tcarm_send_applicant_verification', array($this, 'dispatch_applicant_verification'));
         add_action('init', array($this, 'handle_frontend_submit'));
         add_action('init', array(__CLASS__, 'schedule_pending_upload_cleanup'));
         add_action(self::PENDING_UPLOAD_CLEANUP_HOOK, array($this, 'cleanup_stale_pending_uploads'));
+        add_action('template_redirect', array($this, 'prepare_attachment_browser'), -3);
+        add_action('template_redirect', array($this, 'handle_attachment_read'), -4);
+        add_action('template_redirect', array($this, 'prepare_applicant_access'), -2);
+        add_action('template_redirect', array($this, 'handle_applicant_access_confirmation'), -1);
         add_action('template_redirect', array($this, 'handle_file_download'), 0);
         add_action('template_redirect', array($this, 'handle_frontend_lookup_redirect'), 1);
         add_action('admin_menu', array($this, 'register_admin_menu'));
+        add_action('admin_notices', array($this, 'attachment_security_notices'));
         add_action('admin_init', array($this, 'register_settings'));
+        add_action('admin_init', array($this, 'prepare_attachment_browser'), 0);
         add_action('admin_init', array($this, 'maybe_upgrade'));
         add_filter('option_page_capability_tcarm_settings_group', array($this, 'filter_settings_option_page_capability'));
         add_filter('option_page_capability_tcarm_fields_group', array($this, 'filter_settings_option_page_capability'));
@@ -111,6 +138,7 @@ final class TCARM_Plugin {
         add_action('admin_post_tcarm_bulk_permanently_delete_applications', array($this, 'handle_bulk_permanently_delete_applications'));
         add_action('admin_post_tcarm_resend_email', array($this, 'handle_resend_email'));
         add_action('admin_post_tcarm_send_test_email', array($this, 'handle_send_test_email'));
+        add_action('admin_post_tcarm_attachment_maintenance', array($this, 'handle_attachment_maintenance'));
         add_action('wp_ajax_tcarm_ai_translate_strings', array($this, 'ajax_ai_translate_strings'));
         add_action('phpmailer_init', array($this, 'configure_phpmailer_for_tcarm_mail'));
         add_shortcode('tcarm_form', array($this, 'shortcode_application_form'));

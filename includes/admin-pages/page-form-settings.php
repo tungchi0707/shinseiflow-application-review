@@ -68,7 +68,7 @@ trait TCARM_Admin_Page_Form_Settings_Trait {
         }
         $this->open_admin_wrap(__('Form Settings', 'shinseiflow-application-review'));
         ?>
-            <form method="post" action="options.php" class="tcarm-form-settings-form">
+            <form method="post" action="options.php" class="tcarm-form-settings-form" data-choice-heading="<?php echo esc_attr__('Choice Label Translations', 'shinseiflow-application-review'); ?>" data-choice-original="<?php echo esc_attr__('Original Label', 'shinseiflow-application-review'); ?>" data-choice-value="<?php echo esc_attr__('Shared Value', 'shinseiflow-application-review'); ?>" data-choice-translated="<?php echo esc_attr__('Translated Label', 'shinseiflow-application-review'); ?>">
                 <?php settings_fields('tcarm_fields_group'); ?>
                 <div class="tcarm-panel tcarm-card-panel tcarm-full-panel tcarm-form-settings-editor-panel">
                     <div class="tcarm-panel-header">
@@ -194,7 +194,9 @@ trait TCARM_Admin_Page_Form_Settings_Trait {
                                                     <div class="tcarm-dropdown-choice-list">
                                                         <?php $dropdown_choices = !empty($field['choices']) && is_array($field['choices']) ? $field['choices'] : array(array('label' => '', 'value' => '')); ?>
                                                         <?php foreach ($dropdown_choices as $choice_index => $choice): ?>
-                                                            <div class="tcarm-dropdown-choice-row">
+                                                            <div class="tcarm-dropdown-choice-row" data-tcarm-choice-id="<?php echo esc_attr(isset($choice['value']) && (string) $choice['value'] !== '' ? 'value:' . $choice['value'] : 'initial:' . $choice_index); ?>">
+                                                                <span class="tcarm-choice-drag" title="<?php echo esc_attr__('Drag to reorder', 'shinseiflow-application-review'); ?>" aria-hidden="true">☰</span>
+                                                                <input type="hidden" name="<?php echo esc_attr(self::OPTION_FIELDS); ?>[<?php echo esc_attr($key); ?>][choices][<?php echo esc_attr($choice_index); ?>][_original_value]" value="<?php echo esc_attr(isset($choice['value']) ? $choice['value'] : ''); ?>">
                                                                 <input type="text" name="<?php echo esc_attr(self::OPTION_FIELDS); ?>[<?php echo esc_attr($key); ?>][choices][<?php echo esc_attr($choice_index); ?>][label]" value="<?php echo esc_attr(isset($choice['label']) ? $choice['label'] : ''); ?>" placeholder="<?php echo esc_attr__('Display Name', 'shinseiflow-application-review'); ?>">
                                                                 <input type="text" name="<?php echo esc_attr(self::OPTION_FIELDS); ?>[<?php echo esc_attr($key); ?>][choices][<?php echo esc_attr($choice_index); ?>][value]" value="<?php echo esc_attr(isset($choice['value']) ? $choice['value'] : ''); ?>" placeholder="<?php echo esc_attr__('Saved Value', 'shinseiflow-application-review'); ?>">
                                                                 <button type="button" class="button tcarm-remove-dropdown-choice"><?php echo esc_html__('Delete', 'shinseiflow-application-review'); ?></button>
@@ -257,7 +259,7 @@ trait TCARM_Admin_Page_Form_Settings_Trait {
                                     $section_source_label = $base_language === 'ja' ? $section['label'] : (isset($section_base_tr['label']) ? $section_base_tr['label'] : '');
                                     $section_base_name = self::OPTION_SECTIONS . '[' . $section_key . '][translations][' . $lang . ']';
                                 ?>
-                                    <div class="tcarm-field-translation-section">
+                                    <div class="tcarm-field-translation-section" data-tcarm-choice-section="<?php echo esc_attr($section_key); ?>">
                                         <h3><?php echo esc_html($section['label']); ?></h3>
                                         <div class="tcarm-section-translation-row">
                                             <div class="tcarm-field-translation-source">
@@ -281,7 +283,7 @@ trait TCARM_Admin_Page_Form_Settings_Trait {
                                                 $field_source_label = $base_language === 'ja' ? $field['label'] : (isset($base_tr['label']) ? $base_tr['label'] : '');
                                                 $base_name = self::OPTION_FIELDS . '[' . $key . '][translations][' . $lang . ']';
                                             ?>
-                                                <div class="tcarm-field-translation-row">
+                                                <div class="tcarm-field-translation-row" data-tcarm-choice-field="<?php echo esc_attr($key); ?>">
                                                     <div class="tcarm-field-translation-source">
                                                         <strong><?php echo esc_html($field_source_label); ?></strong>
                                                         <code><?php echo esc_html($key); ?></code>
@@ -297,6 +299,9 @@ trait TCARM_Admin_Page_Form_Settings_Trait {
                                                         <label><?php echo esc_html__('Translated Description', 'shinseiflow-application-review'); ?>
                                                             <textarea data-tcarm-field-language-input="1" data-tcarm-field-language="<?php echo esc_attr($lang); ?>" data-tcarm-field-translation-input="1" data-tcarm-field-translation-lang="<?php echo esc_attr($lang); ?>" data-tcarm-field-translation-key="<?php echo esc_attr($key . '__description'); ?>" name="<?php echo esc_attr($base_name); ?>[description]" rows="2" placeholder="<?php echo esc_attr(isset($field['description']) ? $field['description'] : ''); ?>"><?php echo esc_textarea(isset($tr['description']) ? $tr['description'] : ''); ?></textarea>
                                                         </label>
+                                                        <?php if (in_array($field['type'], array('dropdown', 'radio', 'checkbox_group'), true)): ?>
+                                                            <?php $this->render_choice_translation_fields($key, $field, $lang); ?>
+                                                        <?php endif; ?>
                                                     </div>
                                                 </div>
                                             <?php endforeach; ?>
@@ -417,6 +422,33 @@ trait TCARM_Admin_Page_Form_Settings_Trait {
                 <?php endforeach; ?>
                 <?php submit_button(__('Save Form Settings', 'shinseiflow-application-review')); ?>
             </form>
+        </div>
+        <?php
+    }
+
+    private function render_choice_translation_fields($key, $field, $lang) {
+        $choices = isset($field['choices']) && is_array($field['choices']) ? $field['choices'] : array();
+        ?>
+        <div class="tcarm-choice-translations">
+            <h4><?php echo esc_html__('Choice Label Translations', 'shinseiflow-application-review'); ?></h4>
+            <div class="tcarm-choice-translation-list">
+                <?php foreach ($choices as $index => $choice):
+                    $value = isset($choice['value']) ? (string) $choice['value'] : '';
+                    $label = isset($choice['label']) ? (string) $choice['label'] : '';
+                    $translated = isset($choice['translations'][$lang]['label']) ? $choice['translations'][$lang]['label'] : '';
+                    $name = self::OPTION_FIELDS . '[' . $key . '][choices][' . $index . '][translations][' . $lang . '][label]';
+                ?>
+                    <div class="tcarm-choice-translation-row" data-tcarm-choice-id="<?php echo esc_attr($value !== '' ? 'value:' . $value : 'initial:' . $index); ?>">
+                        <div class="tcarm-choice-translation-reference">
+                            <span><?php echo esc_html__('Original Label', 'shinseiflow-application-review'); ?>: <span class="tcarm-choice-original-label"><?php echo esc_html($label); ?></span></span>
+                            <span><?php echo esc_html__('Shared Value', 'shinseiflow-application-review'); ?>: <code class="tcarm-choice-shared-value"><?php echo esc_html($value); ?></code></span>
+                        </div>
+                        <label><?php echo esc_html__('Translated Label', 'shinseiflow-application-review'); ?>
+                            <input class="tcarm-choice-translation-input" type="text" name="<?php echo esc_attr($name); ?>" value="<?php echo esc_attr($translated); ?>" placeholder="<?php echo esc_attr($label); ?>">
+                        </label>
+                    </div>
+                <?php endforeach; ?>
+            </div>
         </div>
         <?php
     }

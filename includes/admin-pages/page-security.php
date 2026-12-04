@@ -54,7 +54,13 @@ trait TCARM_Admin_Page_Security_Trait {
                                             <span class="tcarm-switch-state" data-tcarm-switch-on="<?php echo esc_attr__('ON', 'shinseiflow-application-review'); ?>" data-tcarm-switch-off="<?php echo esc_attr__('OFF', 'shinseiflow-application-review'); ?>"><?php echo esc_html($settings['turnstile_enabled'] === '1' ? __('ON', 'shinseiflow-application-review') : __('OFF', 'shinseiflow-application-review')); ?></span>
                                         </span>
                                     </label>
-                                    <p id="tcarm_turnstile_description" class="description"><?php echo esc_html__('Add Turnstile verification to application, lookup, and edit forms when needed.', 'shinseiflow-application-review'); ?></p>
+                                    <p id="tcarm_turnstile_description" class="description"><?php echo esc_html__('Turnstile is disabled by default. To use it, create a Cloudflare account and a Turnstile widget, enter both keys, and enable protection for the selected forms.', 'shinseiflow-application-review'); ?></p>
+                                    <p class="description"><?php echo esc_html__("When the widget is displayed, Cloudflare processes the visitor's IP address and browser signals. During submission verification, this site's server sends the response token, Secret Key, and detected client IP address to Cloudflare.", 'shinseiflow-application-review'); ?></p>
+                                    <p class="description">
+                                        <a href="<?php echo esc_url('https://developers.cloudflare.com/turnstile/get-started/'); ?>" target="_blank" rel="noopener noreferrer"><?php echo esc_html__('Cloudflare setup guide', 'shinseiflow-application-review'); ?></a> |
+                                        <a href="<?php echo esc_url('https://www.cloudflare.com/terms/'); ?>" target="_blank" rel="noopener noreferrer"><?php echo esc_html__('Cloudflare service terms', 'shinseiflow-application-review'); ?></a> |
+                                        <a href="<?php echo esc_url('https://www.cloudflare.com/turnstile-privacy-policy/'); ?>" target="_blank" rel="noopener noreferrer"><?php echo esc_html__('Turnstile privacy notice', 'shinseiflow-application-review'); ?></a>
+                                    </p>
                                 </div>
                             </div>
                             <div class="tcarm-turnstile-dependent-settings<?php echo esc_attr($settings['turnstile_enabled'] === '1' ? '' : ' is-disabled'); ?>" data-tcarm-turnstile-dependent-settings aria-disabled="<?php echo esc_attr($settings['turnstile_enabled'] === '1' ? 'false' : 'true'); ?>">
@@ -68,9 +74,11 @@ trait TCARM_Admin_Page_Security_Trait {
                                 </div>
                                 <label class="tcarm-settings-field">Site Key
                                     <input type="text" class="regular-text" name="<?php echo esc_attr(self::OPTION_SETTINGS); ?>[turnstile_site_key]" value="<?php echo esc_attr($settings['turnstile_site_key']); ?>">
+                                    <span class="description"><?php echo esc_html__('Public identifier used to display the Turnstile widget.', 'shinseiflow-application-review'); ?></span>
                                 </label>
                                 <label class="tcarm-settings-field">Secret Key
                                     <input type="password" class="regular-text" name="<?php echo esc_attr(self::OPTION_SETTINGS); ?>[turnstile_secret_key]" value="<?php echo esc_attr($settings['turnstile_secret_key']); ?>">
+                                    <span class="description"><?php echo esc_html__('Private key used for server-side verification with Cloudflare. Do not publish it.', 'shinseiflow-application-review'); ?></span>
                                 </label>
                                 <label class="tcarm-settings-field">Theme
                                     <select name="<?php echo esc_attr(self::OPTION_SETTINGS); ?>[turnstile_theme]"><option value="auto" <?php selected($settings['turnstile_theme'], 'auto'); ?>>auto</option><option value="light" <?php selected($settings['turnstile_theme'], 'light'); ?>>light</option><option value="dark" <?php selected($settings['turnstile_theme'], 'dark'); ?>>dark</option></select>

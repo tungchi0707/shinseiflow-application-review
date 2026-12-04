@@ -12,7 +12,11 @@ trait TCARM_Admin_Page_Translation_Trait {
                 <code><?php echo esc_html($key); ?></code>
             </span>
             <span class="tcarm-translation-field__control">
+                <?php if ($key === 'access.email_body'): ?>
+                <textarea class="regular-text" rows="8" data-tcarm-translation-input="1" data-tcarm-translation-lang="<?php echo esc_attr($lang); ?>" data-tcarm-translation-key="<?php echo esc_attr($key); ?>" data-tcarm-translation-source="<?php echo esc_attr($label); ?>" name="<?php echo esc_attr(self::OPTION_TRANSLATIONS); ?>[<?php echo esc_attr($lang); ?>][<?php echo esc_attr($key); ?>]"><?php echo esc_textarea($value); ?></textarea>
+                <?php else: ?>
                 <input type="text" class="regular-text" data-tcarm-translation-input="1" data-tcarm-translation-lang="<?php echo esc_attr($lang); ?>" data-tcarm-translation-key="<?php echo esc_attr($key); ?>" data-tcarm-translation-source="<?php echo esc_attr($label); ?>" name="<?php echo esc_attr(self::OPTION_TRANSLATIONS); ?>[<?php echo esc_attr($lang); ?>][<?php echo esc_attr($key); ?>]" value="<?php echo esc_attr($value); ?>">
+                <?php endif; ?>
             </span>
         </label>
         <?php
@@ -20,9 +24,18 @@ trait TCARM_Admin_Page_Translation_Trait {
 
     private function translation_groups() {
         return array(
+            'applicant_access' => array(
+                'label' => __('Applicant Email Verification', 'shinseiflow-application-review'),
+                'strings' => self::applicant_access_strings('en'),
+            ),
+            'attachment_verification' => array(
+                'label' => __('Attachment Verification', 'shinseiflow-application-review'),
+                'strings' => self::attachment_translation_strings('en'),
+            ),
             'common_buttons' => array(
                 'label' => __('Common Buttons', 'shinseiflow-application-review'),
                 'strings' => array(
+                'common.next' => 'Next',
                 'common.review_input' => 'Review your input',
                 'common.edit_content' => 'Edit',
                 'common.submit' => 'Submit',
@@ -93,16 +106,12 @@ trait TCARM_Admin_Page_Translation_Trait {
                 'form.upload_help_prefix' => 'Allowed uploads',
                 'form.upload_help_max' => 'Maximum',
                 'form.upload_help_until' => 'files',
-                'common.consent_items' => 'Consent Items',
-                'common.consent_agreed' => 'Agreed',
                 ),
             ),
             'application_review' => array(
                 'label' => __('Application Review', 'shinseiflow-application-review'),
                 'strings' => array(
-                'common.application_view' => 'View Application Content',
                 'confirm.description' => 'Review your input and submit the form.',
-                'common.submitted_content' => 'Submitted Content',
                 ),
             ),
             'submission_complete' => array(
@@ -112,6 +121,7 @@ trait TCARM_Admin_Page_Translation_Trait {
                 'complete.received_description' => 'A confirmation email has been sent. We will contact you again after reviewing your application.',
                 'complete.resubmitted_title' => 'Resubmission received',
                 'complete.resubmitted_description' => 'Your changes have been saved and returned to pending review.',
+                'redirect.description' => 'Redirecting you now. If you are not redirected automatically, use the button below.',
                 ),
             ),
             'application_status' => array(
@@ -142,7 +152,6 @@ trait TCARM_Admin_Page_Translation_Trait {
                 'strings' => array(
                 'download.title' => 'Download Files',
                 'download.description' => 'Approved applicants can download available files.',
-                'common.download' => 'Download',
                 ),
             ),
         );

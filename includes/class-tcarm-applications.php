@@ -27,11 +27,13 @@ trait TCARM_Applications_Trait {
             return array();
         }
         $decoded = json_decode($item->form_data_json, true);
+        if (is_array($decoded) && $this->submission_metadata($item, false)) { unset($decoded['_tcarm_submission']); }
         return is_array($decoded) ? $decoded : array();
     }
 
     private function application_value($item, $key) {
         $extra = is_object($item) ? $this->get_application_extra_data($item) : array();
+        if (is_object($item) && $key === 'form_data_json' && $this->submission_metadata($item, false)) { return wp_json_encode($extra); }
         if (isset($extra[$key]) && is_array($extra[$key])) {
             return $extra[$key];
         }
@@ -61,6 +63,11 @@ trait TCARM_Applications_Trait {
             }
             if ($label === '') {
                 $label = $value;
+            }
+            // Resolve display text only after deriving the shared value from the base label.
+            $translated_label = $this->translated_field_text($choice, 'label');
+            if ($translated_label !== '') {
+                $label = $translated_label;
             }
             $out[] = array('label' => $label, 'value' => $value);
         }
@@ -112,37 +119,43 @@ trait TCARM_Applications_Trait {
     }
 
     private function decode_file_attachments($value) {
-        if (is_array($value)) {
-            return $value;
-        }
-        if (!is_string($value) || trim($value) === '') {
-            return array();
-        }
-        $decoded = json_decode($value, true);
-        if (!is_array($decoded)) {
-            return array();
-        }
         $files = array();
-        foreach ($decoded as $file) {
-            if (!is_array($file) || empty($file['url']) || empty($file['name'])) {
+        foreach ($this->attachment_entries($value) as $entry) {
+            if (!is_array($entry)) {
                 continue;
             }
-            $files[] = array(
-                'name' => sanitize_file_name($file['name']),
-                'original_name' => isset($file['original_name']) ? sanitize_file_name($file['original_name']) : sanitize_file_name($file['name']),
-                'stored_name' => isset($file['stored_name']) ? sanitize_file_name($file['stored_name']) : '',
-                'url' => esc_url_raw($file['url']),
-                'file' => isset($file['file']) ? sanitize_text_field($file['file']) : '',
-                'type' => isset($file['type']) ? sanitize_text_field($file['type']) : '',
-                'size' => isset($file['size']) ? absint($file['size']) : 0,
-            );
+            $file = isset($entry['upload_ref']) ? $this->resolve_attachment_reference($entry['upload_ref']) : $this->resolve_legacy_attachment($entry);
+            if (!$file) {
+                $name = isset($entry['original_name']) ? $entry['original_name'] : (isset($entry['name']) ? $entry['name'] : 'attachment');
+                $file = array('name' => is_string($name) ? sanitize_file_name($name) : 'attachment', 'url' => '', 'file' => '', 'type' => '', 'size' => 0, 'verified' => false);
+            }
+            $files[] = $file;
         }
         return $files;
     }
 
-    private function sanitize_file_value($value) {
-        $attachments = $this->decode_file_attachments(is_array($value) ? wp_json_encode($value) : (string) $value);
-        return !empty($attachments) ? wp_json_encode($attachments) : '';
+    private function sanitize_file_value($value, $field = '') {
+        // Existing attachments come only from this application's saved field, never the POST copy.
+        if ($this->attachment_application_id) {
+            return $this->stored_attachment_value($this->attachment_application_id, $field);
+        }
+        if ($value === '' || $value === array()) {
+            return '';
+        }
+        $entries = $this->attachment_entries($value);
+        $refs = array();
+        if (!$entries || count($entries) > $this->upload_settings()['max_uploads']) {
+            $this->invalid_attachment_fields[$field] = true;
+            return '';
+        }
+        foreach ($entries as $entry) {
+            if (!is_array($entry) || count($entry) !== 1 || !isset($entry['upload_ref']) || !$this->resolve_attachment_reference($entry['upload_ref'], $field)) {
+                $this->invalid_attachment_fields[$field] = true;
+                return '';
+            }
+            $refs[$entry['upload_ref']] = array('upload_ref' => $entry['upload_ref']);
+        }
+        return wp_json_encode(array_values($refs));
     }
 
     private function render_file_value_html($value) {
@@ -156,8 +169,13 @@ trait TCARM_Applications_Trait {
             $url = isset($file['url']) ? $file['url'] : '';
             $type = isset($file['type']) ? $file['type'] : '';
             $html .= '<div class="tcarm-attachment-item">';
+            if (empty($file['verified'])) {
+                $html .= '<span>' . esc_html($name) . '</span></div>';
+                continue;
+            }
             $is_lightbox_image = in_array($type, array('image/jpeg', 'image/png', 'image/gif', 'image/webp'), true);
             if ($is_lightbox_image) {
+                $this->enqueue_image_lightbox_assets();
                 $html .= '<a href="' . esc_url($url) . '" class="tcarm-attachment-lightbox-link" data-tcarm-image-lightbox="1" data-tcarm-lightbox-caption="' . esc_attr($name) . '"><img src="' . esc_url($url) . '" alt="" class="tcarm-attachment-thumb"></a>';
             } elseif (strpos($type, 'image/') === 0) {
                 $html .= '<a href="' . esc_url($url) . '" target="_blank" rel="noopener"><img src="' . esc_url($url) . '" alt="" class="tcarm-attachment-thumb"></a>';
@@ -242,6 +260,7 @@ trait TCARM_Applications_Trait {
     }
 
     private function render_admin_application_sections($item) {
+        $this->attachment_context((int) $item->id);
         $fields = self::get_fields();
         $sections = self::get_sections();
         $grouped = array();
@@ -338,12 +357,14 @@ trait TCARM_Applications_Trait {
     }
 
     private function render_admin_application_edit_form($item) {
+        $this->attachment_context((int) $item->id);
         $fields = self::get_fields();
         $sections = self::get_sections();
         $detail_url = admin_url('admin.php?page=tcarm_applications&action=view&id=' . absint($item->id));
         ?>
         <form id="tcarm-admin-edit-content-form" class="tcarm-admin-application-edit-form" method="post" enctype="multipart/form-data" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
             <?php wp_nonce_field('tcarm_admin_edit_application_content_' . absint($item->id)); ?>
+            <?php echo wp_kses($this->attachment_flow_field(), $this->admin_application_edit_field_allowed_tags()); ?>
             <input type="hidden" name="action" value="tcarm_admin_update_application_content">
             <input type="hidden" name="id" value="<?php echo absint($item->id); ?>">
             <div class="tcarm-admin-application-sections tcarm-admin-application-edit-sections">
@@ -409,7 +430,7 @@ trait TCARM_Applications_Trait {
                         <?php endforeach; ?>
                     </select>
                 <?php elseif ($type === 'file'): ?>
-                    <input type="hidden" name="<?php echo esc_attr($key); ?>" value="<?php echo esc_attr($value); ?>">
+                    <input type="hidden" name="<?php echo esc_attr($key); ?>" value="<?php echo esc_attr($this->client_attachment_value($value)); ?>">
                     <?php if (!empty($value)): ?><div class="tcarm-admin-edit-current-file"><?php echo wp_kses($this->render_file_value_html($value), $this->attachment_html_allowed_tags()); ?></div><?php endif; ?>
                     <input id="tcarm-admin-edit-<?php echo esc_attr($key); ?>" type="file" name="<?php echo esc_attr($key); ?>[]" multiple>
                     <p class="description"><?php echo esc_html__('The current file will be replaced only if you select a new file. If no file is selected, the current file is kept.', 'shinseiflow-application-review'); ?></p>
@@ -487,6 +508,169 @@ trait TCARM_Applications_Trait {
         return $filesystem && $filesystem->move($source, $destination, true);
     }
 
+    private $attachment_http_protection_status = null;
+
+    /** Configuration only: neither a successful write nor a server name proves HTTP denial. */
+    public function initialize_attachment_http_protection() {
+        if ($this->attachment_http_protection_status !== null) {
+            return $this->attachment_http_protection_status;
+        }
+        $this->attachment_http_protection_status = array('status' => 'attention', 'reason' => 'path');
+        $uploads = wp_upload_dir();
+        if (!is_array($uploads) || !empty($uploads['error']) || empty($uploads['basedir']) || !is_string($uploads['basedir']) || !$this->attachment_directory_is_safe('')) {
+            return $this->attachment_http_protection_status;
+        }
+        $root = trailingslashit($uploads['basedir']) . 'tcarm-applications';
+        if (!wp_mkdir_p($root) || !$this->attachment_directory_is_safe('') || !is_dir($root)) {
+            return $this->attachment_http_protection_status;
+        }
+        $this->attachment_http_protection_status = $this->configure_attachment_http_protection($root);
+        return $this->attachment_http_protection_status;
+    }
+
+    /** Preserve every byte outside our complete, top-level marker pair. */
+    private function attachment_http_protection_contents($original) {
+        $begin = '# BEGIN ShinseiFlow Attachment HTTP Protection';
+        $end = '# END ShinseiFlow Attachment HTTP Protection';
+        if (!is_string($original) || strlen($original) > 262144 || strpos($original, "\0") !== false || preg_match('/\r(?!\n)/', $original)) {
+            return false;
+        }
+        $lines = preg_split('/(?<=\n)/', $original, -1, PREG_SPLIT_NO_EMPTY);
+        $start = null;
+        $finish = null;
+        $offset = 0;
+        $stack = array();
+        foreach ($lines as $line) {
+            $text = rtrim($line, "\r\n");
+            if (strpos($text, 'ShinseiFlow Attachment HTTP Protection') !== false) {
+                if ($text === $begin && $start === null && $finish === null && !$stack) {
+                    $start = $offset;
+                } elseif ($text === $end && $start !== null && $finish === null) {
+                    $finish = $offset + strlen($line);
+                } else {
+                    return false;
+                }
+            } elseif ($start === null || $finish !== null) {
+                $text = trim($text);
+                if ($text !== '' && $text[0] !== '#') {
+                    // Do not attempt to merge competing grants, authentication or rewrites.
+                    // The historical plugin FilesMatch uses only Require all denied.
+                    if (preg_match('/^(?:Require\b(?!\s+all\s+denied\s*$)|Auth\w*\b|Allow\b|Deny\b|Order\b|Satisfy\b|Rewrite\w*\b|Redirect\w*\b|SetHandler\b|AddHandler\b|<\/?Require\w*\b)/i', $text)) {
+                        return false;
+                    }
+                    if (preg_match('/^<\/([a-z][a-z0-9]*)\s*>$/i', $text, $match)) {
+                        if (array_pop($stack) !== strtolower($match[1])) { return false; }
+                    } elseif (preg_match('/^<([a-z][a-z0-9]*)\b.*>$/i', $text, $match)) {
+                        $stack[] = strtolower($match[1]);
+                    } elseif ($text[0] === '<') {
+                        return false;
+                    }
+                }
+            }
+            $offset += strlen($line);
+        }
+        if ($stack || (($start === null) !== ($finish === null))) { return false; }
+        $newline = strpos($original, "\r\n") !== false ? "\r\n" : "\n";
+        $block = $begin . $newline . 'Require all denied' . $newline . $end;
+        if ($start === null) {
+            return $original . ($original !== '' && substr($original, -1) !== "\n" ? $newline : '') . $block . $newline;
+        }
+        $last = substr($original, $finish - 1, 1) === "\n" ? $newline : '';
+        return substr($original, 0, $start) . $block . $last . substr($original, $finish);
+    }
+
+    /** Native locks and same-directory publication avoid truncating a live custom .htaccess.
+     * insert_with_markers() rewrites in place and is not an atomic compare-and-replace API.
+     * Uncooperative external editors cannot be made transactional by PHP; changes observed
+     * before publication are rejected, and HTTP effectiveness always remains unverified.
+     */
+    private function configure_attachment_http_protection($root) {
+        $failure = array('status' => 'attention', 'reason' => 'write');
+        $path = $root . '/.htaccess';
+        $lock_path = $root . '/.htaccess.tcarm-lock';
+        $lock = null;
+        $source = null;
+        $output = null;
+        $temporary = '';
+        $temporary_stat = null;
+        try {
+            foreach (array($path, $lock_path) as $file) {
+                clearstatcache(true, $file);
+                if (is_link($file) || (file_exists($file) && !is_file($file))) { return array('status' => 'attention', 'reason' => 'path'); }
+            }
+            // No rewrite, lock creation or recursive scan on an already configured request.
+            if (is_file($path)) {
+                $current = @file_get_contents($path, false, null, 0, 262145);
+                $desired = $this->attachment_http_protection_contents($current);
+                if ($desired === false) { return array('status' => 'attention', 'reason' => 'rules'); }
+                if ($current === $desired) { return array('status' => 'configured', 'reason' => 'unverified'); }
+            }
+            $lock = @fopen($lock_path, 'c+b');
+            if (!$lock || !@flock($lock, LOCK_EX | LOCK_NB)) { return $failure; }
+            $locked = fstat($lock);
+            clearstatcache(true, $lock_path);
+            $named_lock = @lstat($lock_path);
+            if (!$locked || !$named_lock || is_link($lock_path) || $locked['ino'] !== $named_lock['ino'] || $locked['dev'] !== $named_lock['dev'] || ($locked['mode'] & 0170000) !== 0100000 || !$this->attachment_directory_is_safe('')) { return $failure; }
+            clearstatcache(true, $path);
+            if (is_link($path) || (file_exists($path) && !is_file($path))) { return array('status' => 'attention', 'reason' => 'path'); }
+            $original = '';
+            $before = null;
+            if (file_exists($path)) {
+                if (!is_writable($path)) { return $failure; }
+                $source = @fopen($path, 'rb');
+                if (!$source || !@flock($source, LOCK_EX | LOCK_NB)) { return $failure; }
+                $before = fstat($source);
+                $original = @stream_get_contents($source, 262145);
+                if (!$before || !is_string($original) || $before['size'] !== strlen($original)) { return $failure; }
+            }
+            $desired = $this->attachment_http_protection_contents($original);
+            if ($desired === false) { return array('status' => 'attention', 'reason' => 'rules'); }
+            if ($desired === $original) { return array('status' => 'configured', 'reason' => 'unverified'); }
+            $temporary = $root . '/.htaccess.tcarm-' . bin2hex(random_bytes(16)) . '.tmp';
+            $mask = umask(0077);
+            try { $output = @fopen($temporary, 'x+b'); } finally { umask($mask); }
+            if (!$output) { return $failure; }
+            $temporary_stat = fstat($output);
+            $written = 0;
+            while ($written < strlen($desired)) {
+                $bytes = @fwrite($output, substr($desired, $written));
+                if (!is_int($bytes) || $bytes < 1) { return $failure; }
+                $written += $bytes;
+            }
+            if (!@fflush($output) || (function_exists('fsync') && !@fsync($output)) || !@rewind($output) || @stream_get_contents($output, 262145) !== $desired) { return $failure; }
+            if (!@chmod($temporary, $before ? ($before['mode'] & 0777) : 0644) || !$this->attachment_directory_is_safe('')) { return $failure; }
+            clearstatcache(true, $temporary);
+            $staged = @lstat($temporary);
+            if (!$temporary_stat || !$staged || is_link($temporary) || $staged['ino'] !== $temporary_stat['ino'] || $staged['dev'] !== $temporary_stat['dev']) { return $failure; }
+            clearstatcache(true, $path);
+            $now = @lstat($path);
+            if ($before) {
+                if (!$now || is_link($path) || ($now['mode'] & 0170000) !== 0100000 || $before['ino'] !== $now['ino'] || $before['dev'] !== $now['dev'] || $before['mode'] !== $now['mode'] || @file_get_contents($path, false, null, 0, 262145) !== $original) {
+                    return array('status' => 'attention', 'reason' => 'changed');
+                }
+                if (!@rename($temporary, $path)) { return $failure; }
+            } else {
+                // link() creates a previously absent name atomically without clobbering it.
+                if ($now || is_link($path) || !@link($temporary, $path)) { return array('status' => 'attention', 'reason' => 'changed'); }
+            }
+            clearstatcache(true, $path);
+            $published = @lstat($path);
+            if (!$published || is_link($path) || !$temporary_stat || $published['ino'] !== $temporary_stat['ino'] || $published['dev'] !== $temporary_stat['dev'] || @file_get_contents($path, false, null, 0, 262145) !== $desired) { return $failure; }
+            return array('status' => 'configured', 'reason' => 'unverified');
+        } catch (Throwable $error) {
+            return $failure;
+        } finally {
+            if (is_resource($output)) { fclose($output); }
+            if ($temporary !== '' && $temporary_stat) {
+                clearstatcache(true, $temporary);
+                $remaining = @lstat($temporary);
+                if ($remaining && !is_link($temporary) && $remaining['ino'] === $temporary_stat['ino'] && $remaining['dev'] === $temporary_stat['dev']) { @unlink($temporary); }
+            }
+            if (is_resource($source)) { flock($source, LOCK_UN); fclose($source); }
+            if (is_resource($lock)) { flock($lock, LOCK_UN); fclose($lock); }
+        }
+    }
+
     private function write_upload_security_files($dir) {
         if (!$dir || !is_dir($dir) || !$this->filesystem_is_writable($dir)) {
             return;
@@ -506,6 +690,9 @@ trait TCARM_Applications_Trait {
     }
 
     private function ensure_tcarm_upload_directory($relative_subdir = '') {
+        if (!$this->attachment_directory_is_safe($relative_subdir)) {
+            return false;
+        }
         $uploads = wp_upload_dir();
         $base = trailingslashit($uploads['basedir']) . 'tcarm-applications';
         $base_url = trailingslashit($uploads['baseurl']) . 'tcarm-applications';
@@ -565,54 +752,7 @@ trait TCARM_Applications_Trait {
     }
 
     private function migrate_application_attachments($application_id, $data) {
-        $application_id = absint($application_id);
-        if (!$application_id) {
-            return $data;
-        }
-        $uploads = wp_upload_dir();
-        $target_info = $this->ensure_tcarm_upload_directory($this->upload_relative_subdir($application_id));
-        if (!$target_info) {
-            return $data;
-        }
-        $fields = self::get_fields();
-        foreach ($fields as $key => $field) {
-            if ((isset($field['type']) ? $field['type'] : '') !== 'file' || empty($data[$key])) {
-                continue;
-            }
-            $attachments = $this->decode_file_attachments($data[$key]);
-            if (empty($attachments)) {
-                continue;
-            }
-            $changed = false;
-            foreach ($attachments as &$attachment) {
-                $current_file = isset($attachment['file']) ? $attachment['file'] : '';
-                if (!$current_file || !file_exists($current_file)) {
-                    continue;
-                }
-                if (strpos(str_replace('\\', '/', $current_file), '/tcarm-applications/') === false) {
-                    continue;
-                }
-                if (strpos(str_replace('\\', '/', $current_file), '/application-' . $application_id . '/') !== false) {
-                    continue;
-                }
-                $ext = strtolower(pathinfo($current_file, PATHINFO_EXTENSION));
-                if (!$ext) {
-                    continue;
-                }
-                $new_name = $this->secure_upload_filename($application_id, $ext);
-                $new_file = trailingslashit($target_info['path']) . $new_name;
-                if ($this->filesystem_move($current_file, $new_file)) {
-                    $attachment['file'] = $new_file;
-                    $attachment['url'] = trailingslashit($target_info['url']) . $new_name;
-                    $changed = true;
-                }
-            }
-            unset($attachment);
-            if ($changed) {
-                $data[$key] = wp_json_encode($attachments);
-            }
-        }
-        return $data;
+        return $this->commit_attachment_uploads(absint($application_id), $data);
     }
 
     private function normalize_files_array($key) {
@@ -663,26 +803,29 @@ trait TCARM_Applications_Trait {
     }
 
     private function cleanup_request_uploads($uploads) {
-        $upload_dir = wp_upload_dir();
-        $storage_root = realpath(trailingslashit($upload_dir['basedir']) . 'tcarm-applications');
-        if (!$storage_root) {
-            return;
-        }
-        $storage_root = rtrim(str_replace('\\', '/', $storage_root), '/');
+        $base = wp_upload_dir();
+        $prefix = trailingslashit($base['basedir']) . 'tcarm-applications/';
         foreach ($uploads as $upload) {
-            $path = isset($upload['file']) ? (string) $upload['file'] : '';
-            if ($path === '' || is_link($path) || !is_file($path)) {
-                continue;
+            $ref = isset($upload['upload_ref']) ? $upload['upload_ref'] : '';
+            if ($ref !== '') {
+                $record = $this->attachment_record($ref, $raw);
+                if (!$record || !isset($this->registered_attachment_refs[$ref]) || ($record['state'] === 'committed' && $this->attachment_in_application($ref, $record['field']))) {
+                    continue;
+                }
+                $record['state'] = 'expired';
+                if (!$this->attachment_cas($ref, $raw, $record)) {
+                    continue;
+                }
+                if (!$this->queue_attachment_record_cleanup($ref, $record)) { continue; }
+                delete_option('tcarm_upload_pending_' . sprintf('%012d', $record['expires']) . '_' . substr($ref, 4));
+            } else {
+                // Only files just created by this request can reach this branch.
+                $path = isset($upload['file']) ? $upload['file'] : '';
+                $relative = is_string($path) && strpos($path, $prefix) === 0 ? substr($path, strlen($prefix)) : '';
+                if ($this->attachment_flow !== '' && preg_match('#\\A[0-9]{4}/[0-9]{2}/pending/' . $this->attachment_flow . '/[^/]+\\z#D', $relative) && $this->attachment_directory_is_safe($relative) && is_file($path)) {
+                    wp_delete_file($path);
+                }
             }
-            $real_path = realpath($path);
-            if (!$real_path || is_link($path) || !is_file($real_path)) {
-                continue;
-            }
-            $real_path = str_replace('\\', '/', $real_path);
-            if (strpos($real_path, $storage_root . '/') !== 0) {
-                continue;
-            }
-            wp_delete_file($real_path);
         }
     }
 
@@ -709,6 +852,10 @@ trait TCARM_Applications_Trait {
             if (empty($incoming)) {
                 continue;
             }
+            if (!TCARM_Attachment_Crypto::available() || !TCARM_Attachment_Storage::key(true)) {
+                $errors[] = $field['label'] . '：' . $this->attachment_unavailable_text();
+                continue;
+            }
             if ($settings['enabled'] !== '1') {
                 $errors[] = $field['label'] . '：' . __('File attachments are disabled.', 'shinseiflow-application-review');
                 continue;
@@ -720,9 +867,8 @@ trait TCARM_Applications_Trait {
             }
             $attachments = array();
             $allowed_mimes = $this->upload_allowed_mimes($settings['extensions']);
-            $relative_subdir = $this->upload_relative_subdir($application_id);
-            if (!$this->ensure_tcarm_upload_directory($relative_subdir)) {
-                $errors[] = $field['label'] . '：' . __('Could not create the attachment storage directory.', 'shinseiflow-application-review');
+            if ($this->attachment_owner() === '') {
+                $errors[] = $field['label'] . '：' . $this->attachment_error_text();
                 continue;
             }
             foreach ($incoming as $file) {
@@ -751,32 +897,14 @@ trait TCARM_Applications_Trait {
                     continue;
                 }
                 require_once ABSPATH . 'wp-admin/includes/file.php';
-                $file['name'] = $this->secure_upload_filename($application_id, $ext);
-                $this->current_tcarm_upload_subdir = $relative_subdir;
-                add_filter('upload_dir', array($this, 'filter_tcarm_upload_dir'));
-                $moved = wp_handle_upload($file, array(
-                    'test_form' => false,
-                    'mimes' => $allowed_mimes,
-                ));
-                remove_filter('upload_dir', array($this, 'filter_tcarm_upload_dir'));
-                $this->current_tcarm_upload_subdir = '';
-                if (isset($moved['error'])) {
+                try {
+                    $upload = $this->encrypted_handle_upload($file, $original_name, $key, $allowed_mimes);
+                } catch (Throwable $error) {
                     $errors[] = $field['label'] . '：' . __('Could not upload the file.', 'shinseiflow-application-review');
                     continue;
                 }
-                $request_uploads[] = array(
-                    'field_key' => $key,
-                    'file' => isset($moved['file']) ? (string) $moved['file'] : '',
-                );
-                $attachments[] = array(
-                    'name' => $original_name,
-                    'original_name' => $original_name,
-                    'stored_name' => basename(isset($moved['file']) ? $moved['file'] : ''),
-                    'url' => isset($moved['url']) ? esc_url_raw($moved['url']) : '',
-                    'file' => isset($moved['file']) ? sanitize_text_field($moved['file']) : '',
-                    'type' => isset($moved['type']) ? sanitize_text_field($moved['type']) : '',
-                    'size' => isset($file['size']) ? absint($file['size']) : 0,
-                );
+                $request_uploads[] = $upload + array('field_key' => $key);
+                $attachments[] = array('upload_ref' => $upload['upload_ref']);
             }
             if (!empty($attachments)) {
                 $data[$key] = wp_json_encode($attachments);
@@ -796,67 +924,8 @@ trait TCARM_Applications_Trait {
     }
 
     public function cleanup_stale_pending_uploads() {
-        $upload_dir = wp_upload_dir();
-        $storage_root_path = trailingslashit($upload_dir['basedir']) . 'tcarm-applications';
-        if (is_link($storage_root_path)) {
-            return;
-        }
-        $storage_root = realpath($storage_root_path);
-        if (!$storage_root || is_link($storage_root)) {
-            return;
-        }
-        $storage_root = rtrim(str_replace('\\', '/', $storage_root), '/');
-        $pending_dirs = glob($storage_root . '/*/*/pending', GLOB_ONLYDIR);
-        if (!is_array($pending_dirs)) {
-            return;
-        }
-        $cutoff = time() - DAY_IN_SECONDS;
-        foreach ($pending_dirs as $pending_dir) {
-            if (is_link($pending_dir)) {
-                continue;
-            }
-            $real_pending_dir = realpath($pending_dir);
-            if (!$real_pending_dir || is_link($pending_dir) || !is_dir($real_pending_dir)) {
-                continue;
-            }
-            $real_pending_dir = rtrim(str_replace('\\', '/', $real_pending_dir), '/');
-            $relative = ltrim(substr($real_pending_dir, strlen($storage_root)), '/');
-            if (strpos($real_pending_dir, $storage_root . '/') !== 0 || !preg_match('#^[0-9]{4}/[0-9]{2}/pending$#', $relative)) {
-                continue;
-            }
-            try {
-                $files = new FilesystemIterator($real_pending_dir, FilesystemIterator::SKIP_DOTS);
-            } catch (UnexpectedValueException $e) {
-                continue;
-            }
-            foreach ($files as $file_info) {
-                try {
-                    $name = $file_info->getFilename();
-                    if ($name === '.htaccess' || $name === 'index.html' || $file_info->isLink() || !$file_info->isFile()) {
-                        continue;
-                    }
-                    $path = $file_info->getPathname();
-                    if (is_link($path) || !is_file($path)) {
-                        continue;
-                    }
-                    $modified = @filemtime($path);
-                    if ($modified === false || $modified >= $cutoff) {
-                        continue;
-                    }
-                    $real_path = realpath($path);
-                    if (!$real_path || is_link($path) || !is_file($real_path)) {
-                        continue;
-                    }
-                    $real_path = str_replace('\\', '/', $real_path);
-                    if (dirname($real_path) !== $real_pending_dir || strpos($real_path, $real_pending_dir . '/') !== 0) {
-                        continue;
-                    }
-                    wp_delete_file($real_path);
-                } catch (RuntimeException $e) {
-                    continue;
-                }
-            }
-        }
+        $this->cleanup_attachment_records();
+        // Unindexed historical files are reported for review, never deleted by a glob.
     }
 
     public static function statuses() {
@@ -919,12 +988,23 @@ trait TCARM_Applications_Trait {
             if (!$item || !empty($item->deleted_at)) {
                 continue;
             }
+            if (!$this->attachment_lock_application($id)) { continue; }
+            if ($this->revoke_applicant_access($id) !== true) {
+                wp_die(esc_html__('Applicant access could not be safely revoked. The operation was stopped. Please try again.', 'shinseiflow-application-review'));
+            }
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Required plugin-owned custom application table soft delete; WordPress core APIs do not apply.
-            $wpdb->update($table, array(
+            $deleted = $wpdb->update($table, array(
                 'deleted_at' => $deleted_at,
                 'deleted_by' => $deleted_by,
                 'updated_at' => current_time('mysql'),
             ), array('id' => $id), array('%s', '%d', '%s'), array('%d'));
+            if ($deleted === false || $wpdb->last_error !== '') {
+                wp_die(esc_html__('Could not update the application content.', 'shinseiflow-application-review'));
+            }
+            if ($deleted === 0) {
+                $current = $this->attachment_item($id);
+                if ($wpdb->last_error !== '' || !$current || empty($current->deleted_at)) { wp_die(esc_html__('Could not update the application content.', 'shinseiflow-application-review')); }
+            }
             $this->append_application_history($id, 'moved_to_deleted');
         }
         self::flush_application_cache();
@@ -942,18 +1022,29 @@ trait TCARM_Applications_Trait {
             wp_die(esc_html__('Invalid request.', 'shinseiflow-application-review'));
         }
         check_admin_referer('tcarm_restore_application_' . $id, 'tcarm_restore_nonce');
+        if (!$this->attachment_lock_application($id)) { wp_die(esc_html__('Attachment maintenance is in progress. Please retry.', 'shinseiflow-application-review')); }
         $item = $this->get_application($id);
         if (!$item) {
             wp_die(esc_html__('Application not found.', 'shinseiflow-application-review'));
         }
+        if ($this->revoke_applicant_access($id) !== true) {
+            wp_die(esc_html__('Applicant access could not be safely revoked. The operation was stopped. Please try again.', 'shinseiflow-application-review'));
+        }
         global $wpdb;
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Required plugin-owned custom application table restore; WordPress core APIs do not apply.
-        $wpdb->query($wpdb->prepare(
+        $restored = $wpdb->query($wpdb->prepare(
             "UPDATE %i SET deleted_at = NULL, deleted_by = 0, updated_at = %s WHERE id = %d",
             self::table_name(),
             current_time('mysql'),
             $id
         ));
+        if ($restored === false || $wpdb->last_error !== '') {
+            wp_die(esc_html__('Could not update the application content.', 'shinseiflow-application-review'));
+        }
+        if ($restored === 0) {
+            $current = $this->attachment_item($id);
+            if ($wpdb->last_error !== '' || !$current || !empty($current->deleted_at)) { wp_die(esc_html__('Could not update the application content.', 'shinseiflow-application-review')); }
+        }
         self::flush_application_cache();
         $this->append_application_history($id, 'restored_from_deleted');
         wp_safe_redirect(admin_url('admin.php?page=tcarm_applications&tcarm_notice=restored'));
@@ -978,7 +1069,7 @@ trait TCARM_Applications_Trait {
         }
         global $wpdb;
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Required plugin-owned custom application table permanent delete; WordPress core APIs do not apply.
-        $deleted = $wpdb->delete(self::table_name(), array('id' => $id), array('%d'));
+        $deleted = $this->delete_application_with_attachments($id);
         self::flush_application_cache();
         $notice = $deleted ? 'permanently_deleted' : 'permanent_delete_failed';
         wp_safe_redirect(admin_url('admin.php?page=tcarm_applications&tcarm_notice=' . $notice));
@@ -1007,7 +1098,7 @@ trait TCARM_Applications_Trait {
                 continue;
             }
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Required plugin-owned custom application table bulk permanent delete; WordPress core APIs do not apply.
-            $deleted = $wpdb->delete(self::table_name(), array('id' => $id), array('%d'));
+            $deleted = $this->delete_application_with_attachments($id);
             if ($deleted) {
                 $success++;
             } else {
@@ -1051,11 +1142,11 @@ trait TCARM_Applications_Trait {
         );
     }
 
-    private function build_admin_application_content_update($data) {
+    private function build_admin_application_content_update($data, $item = null) {
         $allowed_columns = array_flip(self::application_db_columns());
         $protected = array_flip($this->admin_edit_protected_columns());
         $update = array(
-            'form_data_json' => wp_json_encode($data),
+            'form_data_json' => $this->submission_json($data, $item),
             'updated_at' => current_time('mysql'),
         );
         foreach ($data as $key => $value) {
@@ -1082,11 +1173,13 @@ trait TCARM_Applications_Trait {
             wp_die(esc_html__('Application not found.', 'shinseiflow-application-review'));
         }
         // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Admin edit payload is sanitized by sanitize_application_data() immediately after nonce verification.
-        $data = $this->sanitize_application_data($_POST);
-        $file_errors = $this->process_file_uploads($data, $id);
+        $data = $this->sanitize_application_data($_POST, $id);
+        $request_uploads = array();
+        $file_errors = $this->process_file_uploads($data, $id, $request_uploads);
         $errors = array_merge($this->validate_application_data($data), $file_errors);
         $detail_url = admin_url('admin.php?page=tcarm_applications&action=view&id=' . $id);
         if (!empty($errors)) {
+            $this->cleanup_request_uploads($request_uploads);
             set_transient('tcarm_admin_edit_errors_' . $id . '_' . get_current_user_id(), $errors, 60);
             wp_safe_redirect(add_query_arg(array(
                 'edit_content' => '1',
@@ -1095,20 +1188,32 @@ trait TCARM_Applications_Trait {
             exit;
         }
 
+        if (!$this->claim_attachment_uploads($data)) {
+            $this->cleanup_request_uploads($request_uploads);
+            wp_die(esc_html($this->attachment_error_text()));
+        }
+        $data = $this->migrate_application_attachments($id, $data);
+        if ($this->attachment_commit_failed) {
+            $this->cleanup_request_uploads($request_uploads);
+            wp_die(esc_html($this->attachment_error_text()));
+        }
         global $wpdb;
-        $update = $this->build_admin_application_content_update($data);
+        $update = $this->build_admin_application_content_update($data, $item);
         $filtered_update = self::filter_db_data($update);
+        $access_revoked = !isset($filtered_update['contact_email']) || strtolower($filtered_update['contact_email']) === strtolower($item->contact_email) || $this->revoke_applicant_access($id) === true;
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Required plugin-owned custom application table content update; WordPress core APIs do not apply.
-        $updated = $wpdb->update(self::table_name(), $filtered_update, array('id' => $id), $this->application_db_formats_for($filtered_update), array('%d'));
+        $updated = $access_revoked ? $wpdb->update(self::table_name(), $filtered_update, array('id' => $id), $this->application_db_formats_for($filtered_update), array('%d')) : false;
         self::flush_application_cache();
         if ($updated === false) {
-            set_transient('tcarm_admin_edit_errors_' . $id . '_' . get_current_user_id(), array(__('Could not update the application content.', 'shinseiflow-application-review')), 60);
+            $this->cleanup_request_uploads($request_uploads);
+            set_transient('tcarm_admin_edit_errors_' . $id . '_' . get_current_user_id(), array($access_revoked ? __('Could not update the application content.', 'shinseiflow-application-review') : __('Applicant access could not be safely revoked. The operation was stopped. Please try again.', 'shinseiflow-application-review')), 60);
             wp_safe_redirect(add_query_arg(array(
                 'edit_content' => '1',
                 'tcarm_content_edit' => 'error',
             ), $detail_url));
             exit;
         }
+        $this->cleanup_replaced_attachments($id);
         $this->append_application_history_entry($id, 'admin_edited_application_content', 'An administrator edited the application content.');
         wp_safe_redirect(add_query_arg('tcarm_content_edit', 'success', $detail_url));
         exit;

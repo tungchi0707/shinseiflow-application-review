@@ -641,6 +641,14 @@ trait TCARM_Settings_Trait {
             $choices = array();
             if (in_array($type, array('dropdown', 'radio', 'checkbox_group'), true) && !empty($field['choices']) && is_array($field['choices'])) {
                 $choice_values = array();
+                $previous_choices = array();
+                if (isset($current_fields[$key]['choices']) && is_array($current_fields[$key]['choices'])) {
+                    foreach ($current_fields[$key]['choices'] as $previous_choice) {
+                        if (is_array($previous_choice) && isset($previous_choice['value'])) {
+                            $previous_choices[(string) $previous_choice['value']] = $previous_choice;
+                        }
+                    }
+                }
                 foreach ($field['choices'] as $choice) {
                     if (!is_array($choice)) {
                         continue;
@@ -673,10 +681,31 @@ trait TCARM_Settings_Trait {
                         return $current_fields;
                     }
                     $choice_values[$choice_value] = true;
-                    $choices[] = array(
+                    // The original canonical value follows the row, not its numeric position.
+                    // An explicitly empty original value identifies a newly added choice.
+                    $original_value = array_key_exists('_original_value', $choice) ? sanitize_title($choice['_original_value']) : $choice_value;
+                    $previous_translations = isset($previous_choices[$original_value]['translations']) && is_array($previous_choices[$original_value]['translations']) ? $previous_choices[$original_value]['translations'] : array();
+                    $posted_translations = isset($choice['translations']) && is_array($choice['translations']) ? $choice['translations'] : array();
+                    $choice_translations = array();
+                    foreach (self::supported_languages() as $lang_code => $lang_label) {
+                        if ($lang_code === 'ja') {
+                            continue;
+                        }
+                        $previous_label = isset($previous_translations[$lang_code]['label']) ? $previous_translations[$lang_code]['label'] : '';
+                        $translated_label = isset($posted_translations[$lang_code]) && is_array($posted_translations[$lang_code]) && array_key_exists('label', $posted_translations[$lang_code]) ? $posted_translations[$lang_code]['label'] : $previous_label;
+                        $translated_label = sanitize_text_field($translated_label);
+                        if ($translated_label !== '') {
+                            $choice_translations[$lang_code] = array('label' => $translated_label);
+                        }
+                    }
+                    $clean_choice = array(
                         'label' => $choice_label,
                         'value' => $choice_value,
                     );
+                    if (!empty($choice_translations)) {
+                        $clean_choice['translations'] = $choice_translations;
+                    }
+                    $choices[] = $clean_choice;
                 }
             }
             $translations = array();

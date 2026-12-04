@@ -103,10 +103,7 @@ trait TCARM_Assets_Trait {
                 );
             }
             if ($is_application_detail_page) {
-                $admin_scripts['tcarm-admin-image-lightbox'] = array(
-                    'path' => 'assets/js/admin-image-lightbox.js',
-                    'dependencies' => array('jquery'),
-                );
+                $this->enqueue_image_lightbox_assets();
             }
             if ($is_registered_admin_page) {
                 $admin_scripts['tcarm-admin-mobile-nav'] = array(
@@ -205,6 +202,24 @@ trait TCARM_Assets_Trait {
                 wp_enqueue_script('tcarm-admin-security', self::plugin_url() . 'assets/js/admin-security.js', array('jquery'), self::VERSION, true);
             }
         }
+    }
+
+    private function enqueue_image_lightbox_assets() {
+        // Content may render after wp_head(), including through blocks or templates.
+        // WordPress prints late-enqueued styles alongside the footer scripts.
+        wp_enqueue_style('tcarm-image-lightbox', self::plugin_url() . 'assets/css/image-lightbox.css', array(), self::VERSION);
+        if (wp_script_is('tcarm-admin-image-lightbox', 'enqueued')) { return; }
+        wp_enqueue_script('tcarm-admin-image-lightbox', self::plugin_url() . 'assets/js/admin-image-lightbox.js', array('jquery'), self::VERSION, true);
+        wp_localize_script(
+            'tcarm-admin-image-lightbox',
+            'tcarmImageLightboxI18n',
+            array(
+                'close' => __('Close', 'shinseiflow-application-review'),
+                'imagePreview' => __('Image preview', 'shinseiflow-application-review'),
+                'loadingImage' => __('Loading image...', 'shinseiflow-application-review'),
+                'imageLoadFailed' => __('The image could not be loaded. Please refresh the page and try again.', 'shinseiflow-application-review'),
+            )
+        );
     }
 
     private function current_page_has_tcarm_legacy_shortcode() {

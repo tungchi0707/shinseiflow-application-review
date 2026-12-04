@@ -1320,3 +1320,23 @@
     word-break: break-word;
   }
 }
+/* Email verification reuses the existing frontend card and button layout. */
+.tcarm-front .tcarm-access-card {
+    max-width: 680px;
+    margin-inline: auto;
+    overflow-wrap: anywhere;
+}
+.tcarm-front .tcarm-access-email-icon {
+    display: block;
+    font-size: 36px;
+    line-height: 1.2;
+    margin-bottom: 12px;
+}
+.tcarm-front .tcarm-access-card form + .tcarm-actions {
+    margin-top: 16px;
+}
+.tcarm-front .tcarm-access-email-icon .tcarm-front-step-symbol {
+    width: 36px;
+    height: 36px;
+    font-size: 36px;
+}

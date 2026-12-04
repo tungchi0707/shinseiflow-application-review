@@ -9,10 +9,34 @@ trait TCARM_Shortcodes_Trait {
 
     public function shortcode_application_form($atts = array()) {
         $this->set_current_form_options_from_shortcode($atts);
+        $request_method = isset($_SERVER['REQUEST_METHOD']) && is_string($_SERVER['REQUEST_METHOD']) ? sanitize_text_field(wp_unslash($_SERVER['REQUEST_METHOD'])) : '';
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- This read-only result is protected by its browser-bound receipt; retrying uses a nonce-checked POST.
+        if ($request_method === 'GET' && isset($_GET['tcarm_submission_result'])) {
+            return $this->render_submission_result();
+        }
+        // Recovery is a one-time GET, not another submission of the failed POST.
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- A random credential, browser binding and atomic consumption protect this read.
+        if ($request_method === 'GET' && isset($_GET['tcarm_submit_retry'])) {
+            $this->applicant_access_headers();
+            $saved = $this->consume_frontend_submit_error();
+            $errors = array(__('The failed submission could not be restored. The saved form has expired, has already been restored, or is unavailable in this browser. Please enter your information again.', 'shinseiflow-application-review'));
+            if ($saved) {
+                $this->attachment_context(0, array('tcarm_upload_flow' => $saved['flow']));
+                $errors = $saved['errors'];
+                $data = $this->frontend_retry_data($saved['data'], $saved['data'], $errors);
+                return $this->render_frontend_form($data, array_values(array_unique($errors)), $saved['consents']);
+            }
+            return $this->render_frontend_form(array(), $errors);
+        }
         // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Step only selects the frontend form state; confirm submissions verify the frontend nonce immediately below.
         $step = isset($_POST['tcarm_step']) ? sanitize_key(wp_unslash($_POST['tcarm_step'])) : 'form';
         $errors = array();
         $data = array();
+        if (isset($_POST['tcarm_back_to_form'])) {
+            check_admin_referer('tcarm_frontend_form', 'tcarm_nonce');
+            $data = $this->sanitize_application_data($_POST);
+            return $this->render_frontend_form($data, $this->attachment_validation_errors());
+        }
         if ($step === 'confirm') {
             check_admin_referer('tcarm_frontend_form', 'tcarm_nonce');
             $settings = self::get_settings();
@@ -51,6 +75,9 @@ trait TCARM_Shortcodes_Trait {
     }
 
     public function handle_frontend_submit() {
+        if (isset($_POST['tcarm_back_to_form'])) {
+            return;
+        }
         // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Submit marker only routes to the edit handler; the handler verifies its own nonce.
         if (isset($_POST['tcarm_edit_final_submit'])) {
             $this->handle_frontend_edit_submit();
@@ -63,6 +90,8 @@ trait TCARM_Shortcodes_Trait {
         if (!isset($_POST['tcarm_nonce']) || !wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['tcarm_nonce'])), 'tcarm_frontend_form')) {
             wp_die(esc_html__('Invalid request.', 'shinseiflow-application-review'));
         }
+        // Keep missing/non-string input distinct from a supplied but unsupported language.
+        $redirect_lang = isset($_POST['tcarm_lang']) && is_string($_POST['tcarm_lang']) ? $this->normalize_language_code(sanitize_text_field(wp_unslash($_POST['tcarm_lang']))) : null;
         $settings = self::get_settings();
         if ($settings['honeypot_enabled'] === '1' && $this->posted_honeypot_has_value()) {
             $this->log_blocked_submission('Application submission', 'honeypot', 'Hidden field was filled in', $this->extract_contact_from_post());
@@ -71,6 +100,14 @@ trait TCARM_Shortcodes_Trait {
         if ($settings['honeypot_enabled'] === '1' && $this->is_too_fast_submission()) {
             $this->log_blocked_submission('Application submission', 'too_fast', 'Submission time was too short', $this->extract_contact_from_post());
             wp_die(esc_html__('The submission was too fast. Please check your input and try again.', 'shinseiflow-application-review'));
+        }
+        // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- submission_request() validates only the random receipt, flow and server-side browser binding.
+        $submission = $this->submission_request($_POST);
+        if (!$submission) {
+            wp_die(esc_html__('This submission receipt is invalid, expired, or unavailable in this browser. No new application has been created by this retry.', 'shinseiflow-application-review'));
+        }
+        if ($submission['state'] !== 'ready') {
+            $this->redirect_submission_result($this->execute_submission($submission), $redirect_lang ?? $this->current_language());
         }
         // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Full form payload is sanitized by sanitize_application_data() immediately after nonce verification.
         $data = $this->sanitize_application_data($_POST);
@@ -81,62 +118,156 @@ trait TCARM_Shortcodes_Trait {
                 $errors[] = __('Robot prevention verification failed. Please try again.', 'shinseiflow-application-review');
             }
         }
-        if ($errors) {
-            set_transient('tcarm_last_errors_' . get_current_user_id(), $errors, 60);
+        if (!$errors) {
+            $ip = $this->get_request_ip();
+            if (!$this->check_rate_limit_if_enabled('submit_ip', $ip, 5, 10 * MINUTE_IN_SECONDS) || !$this->check_rate_limit_if_enabled('submit_email', strtolower($data['contact_email']), 3, 10 * MINUTE_IN_SECONDS)) {
+                $this->log_blocked_submission('Application submission', 'rate_limit', 'Repeated submissions in a short time', $data);
+                wp_die(esc_html__('Too many submissions were made. Please wait a while and try again.', 'shinseiflow-application-review'));
+            }
+            $result = $this->execute_submission($submission, $data);
+            if ($result['kind'] !== 'failed') {
+                $this->redirect_submission_result($result, $redirect_lang ?? $this->current_language());
+            }
+            $errors = array(__('Your application could not be saved. Please review the form and try again.', 'shinseiflow-application-review'));
+        }
+        // Prepare recovery only for a failed, nonce-verified submission.
+        $consents = array();
+        if ($this->frontend_submit_error_name($this->attachment_flow) !== '') {
+            foreach (self::get_consent_items() as $key => $item) {
+                if ($item['enabled'] === '1' && (!isset($item['show_checkbox']) || $item['show_checkbox'] === '1') && isset($_POST['tcarm_consents'][$key]) && $_POST['tcarm_consents'][$key] === '1') {
+                    $consents[$key] = '1';
+                }
+            }
+            // Only file references are collected, then checked individually against server records.
+            $source = array();
+            foreach (self::get_fields() as $key => $field) {
+                if ($field['type'] === 'file' && isset($_POST[$key])) {
+                    // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- frontend_retry_data() accepts only server-verified pending references.
+                    $source[$key] = wp_unslash($_POST[$key]);
+                }
+            }
+            $data = $this->frontend_retry_data($data, $source, $errors);
+        }
+        $this->redirect_frontend_submit_error($data, $errors, $redirect_lang ?? '', $consents);
+    }
+
+    public function prepare_frontend_submit_error() {
+        // Set response/cache protection before the theme outputs headers or form contents.
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- A query marker only disables caching; it does not disclose or authorize data.
+        if (isset($_GET['tcarm_submit_retry'])) {
+            $this->applicant_access_headers();
+        }
+    }
+
+    private function frontend_submit_error_name($flow) {
+        $browser = $this->attachment_browser();
+        if ($browser === '' || !is_string($flow) || !preg_match('/\A[a-f0-9]{64}\z/D', $flow)) {
+            return '';
+        }
+        return 'tcarm_last_errors_' . hash_hmac('sha256', $browser . '|' . $flow, wp_salt('auth'));
+    }
+
+    private function frontend_retry_data($data, $source, &$errors) {
+        $safe = array();
+        foreach (self::get_fields() as $key => $field) {
+            if ($field['type'] !== 'file') {
+                // These values have already passed sanitize_application_data(); do not unslash them twice.
+                $safe[$key] = isset($data[$key]) ? $data[$key] : '';
+                continue;
+            }
+            $value = isset($source[$key]) ? $source[$key] : '';
+            $refs = array();
+            if ($value !== '' && $value !== array()) {
+                $entries = $this->attachment_entries($value);
+                if (!$entries || count($entries) > $this->upload_settings()['max_uploads']) {
+                    $errors[] = __('Some attachments are no longer available. Please select those files again.', 'shinseiflow-application-review');
+                    $entries = array();
+                }
+                foreach ($entries as $entry) {
+                    $ref = is_array($entry) && count($entry) === 1 && isset($entry['upload_ref']) ? $entry['upload_ref'] : '';
+                    $record = $this->attachment_record($ref);
+                    if (!$record || $record['state'] !== 'pending' || !$this->resolve_attachment_reference($ref, $key)) {
+                        $errors[] = __('Some attachments are no longer available. Please select those files again.', 'shinseiflow-application-review');
+                        continue;
+                    }
+                    $refs[$ref] = array('upload_ref' => $ref);
+                }
+            }
+            $safe[$key] = $refs ? wp_json_encode(array_values($refs)) : '';
+        }
+        return $safe;
+    }
+
+    private function redirect_frontend_submit_error($data, $errors, $lang, $consents) {
+        $this->applicant_access_headers();
+        $flow = $this->attachment_flow;
+        $name = $this->frontend_submit_error_name($flow);
+        $args = array('tcarm_submit_retry' => 'unavailable');
+        if ($name !== '') {
+            $token = bin2hex(random_bytes(32));
+            $expires = time() + 10 * MINUTE_IN_SECONDS;
+            $raw = wp_json_encode(array('flow' => $flow, 'token_hash' => hash('sha256', $token), 'expires' => $expires, 'data' => $data, 'consents' => $consents, 'errors' => array_values(array_unique($errors))));
+            if (is_string($raw)) {
+                // One short-lived, non-autoload record per browser/flow; a later failure replaces the old credential.
+                if (!add_option($name, $raw, '', false)) {
+                    update_option($name, $raw, false);
+                }
+                $scheduled = wp_next_scheduled('tcarm_cleanup_frontend_submit_error', array($name)) || wp_schedule_single_event($expires, 'tcarm_cleanup_frontend_submit_error', array($name));
+                if ($scheduled && $this->applicant_option_read($name) === $raw) {
+                    $args = array('tcarm_submit_retry' => $token, 'tcarm_retry_flow' => $flow);
+                } else {
+                    $this->applicant_option_consume($name, $raw);
+                }
+            }
+        }
+        if ($this->should_add_lang_query($lang)) {
+            $args['lang'] = $lang;
+        }
+        wp_safe_redirect(add_query_arg($args, remove_query_arg(array('tcarm_submitted', 'tcarm_code', 'tcarm_token', 'tcarm_submit_retry', 'tcarm_retry_flow', 'tcarm_submission_result', 'tcarm_upload_flow', 'tcarm_notification_pending'))), 303);
+        exit;
+    }
+
+    private function consume_frontend_submit_error() {
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- This is a browser-bound single-use recovery credential, not a WordPress authentication token.
+        $token = isset($_GET['tcarm_submit_retry']) && is_string($_GET['tcarm_submit_retry']) ? filter_var(wp_unslash($_GET['tcarm_submit_retry']), FILTER_VALIDATE_REGEXP, array('options' => array('regexp' => '/\A[a-f0-9]{64}\z/D', 'default' => ''))) : '';
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Flow is checked against the browser-bound server record below.
+        $flow = isset($_GET['tcarm_retry_flow']) && is_string($_GET['tcarm_retry_flow']) ? filter_var(wp_unslash($_GET['tcarm_retry_flow']), FILTER_VALIDATE_REGEXP, array('options' => array('regexp' => '/\A[a-f0-9]{64}\z/D', 'default' => ''))) : '';
+        $name = $this->frontend_submit_error_name($flow);
+        if ($name === '' || !preg_match('/\A[a-f0-9]{64}\z/D', $token)) {
+            return null;
+        }
+        $raw = $this->applicant_option_read($name);
+        $saved = is_string($raw) ? json_decode($raw, true) : null;
+        if (!is_array($saved) || !isset($saved['expires'], $saved['flow'], $saved['token_hash'], $saved['data'], $saved['consents'], $saved['errors']) || $saved['expires'] <= time() || $saved['flow'] !== $flow || !is_string($saved['token_hash']) || !hash_equals($saved['token_hash'], hash('sha256', $token)) || !is_array($saved['data']) || !is_array($saved['consents']) || !is_array($saved['errors']) || !$saved['errors']) {
+            return null;
+        }
+        return $this->applicant_option_consume($name, $raw) ? $saved : null;
+    }
+
+    private function clear_frontend_submit_error() {
+        $name = $this->frontend_submit_error_name($this->attachment_flow);
+        if ($name !== '') {
+            $raw = $this->applicant_option_read($name);
+            if (is_string($raw)) {
+                $this->applicant_option_consume($name, $raw);
+            }
+        }
+    }
+
+    public function cleanup_frontend_submit_error($name) {
+        if (!is_string($name) || !preg_match('/\Atcarm_last_errors_[a-f0-9]{64}\z/D', $name)) {
             return;
         }
-        $ip = $this->get_request_ip();
-        if (!$this->check_rate_limit_if_enabled('submit_ip', $ip, 5, 10 * MINUTE_IN_SECONDS) || !$this->check_rate_limit_if_enabled('submit_email', strtolower($data['contact_email']), 3, 10 * MINUTE_IN_SECONDS)) {
-            $this->log_blocked_submission('Application submission', 'rate_limit', 'Repeated submissions in a short time', $data);
-            wp_die(esc_html__('Too many submissions were made. Please wait a while and try again.', 'shinseiflow-application-review'));
+        $raw = $this->applicant_option_read($name);
+        if (!is_string($raw)) {
+            return;
         }
-        global $wpdb;
-        $now = current_time('mysql');
-        $code = $this->generate_application_code();
-        $insert = array_merge($data, array(
-            'form_data_json' => wp_json_encode($data),
-            'application_code' => $code,
-            'status' => 'pending',
-            'submitted_ip' => isset($_SERVER['REMOTE_ADDR']) ? sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR'])) : '',
-            'user_agent' => isset($_SERVER['HTTP_USER_AGENT']) ? sanitize_textarea_field(wp_unslash($_SERVER['HTTP_USER_AGENT'])) : '',
-            'created_at' => $now,
-            'updated_at' => $now,
-        ));
-        $filtered_insert = self::filter_db_data($insert);
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Required plugin-owned custom application table insert; WordPress core APIs do not apply.
-        $wpdb->insert(self::table_name(), $filtered_insert, $this->application_db_formats_for($filtered_insert));
-        self::flush_application_cache();
-        $id = (int) $wpdb->insert_id;
-        if ($id) {
-            $data = $this->migrate_application_attachments($id, $data);
-            $filtered_update = self::filter_db_data(array_merge($data, array(
-                'form_data_json' => wp_json_encode($data),
-                'updated_at' => $now,
-            )));
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Required plugin-owned custom application table post-insert attachment update; WordPress core APIs do not apply.
-            $wpdb->update(self::table_name(), $filtered_update, array('id' => $id), $this->application_db_formats_for($filtered_update), array('%d'));
-            self::flush_application_cache();
+        $saved = json_decode($raw, true);
+        if (is_array($saved) && isset($saved['expires']) && $saved['expires'] > time()) {
+            wp_schedule_single_event($saved['expires'], 'tcarm_cleanup_frontend_submit_error', array($name));
+        } elseif (!$this->applicant_option_consume($name, $raw)) {
+            wp_schedule_single_event(time() + MINUTE_IN_SECONDS, 'tcarm_cleanup_frontend_submit_error', array($name));
         }
-        $item = $this->get_application($id);
-        if ($item) {
-            $this->append_application_history($id, 'application_received', 'Applicant');
-            $this->send_template_email($item->contact_email, 'received', $item);
-            $this->append_application_history($id, 'applicant_auto_reply_sent', 'System');
-            $settings = self::get_settings();
-            $this->send_template_email($settings['recipient_email'], 'admin', $item, true);
-            $this->append_application_history($id, 'admin_notification_sent', 'System');
-        }
-        $success_args = array('tcarm_submitted' => '1', 'tcarm_code' => rawurlencode($code));
-        $submit_lang = isset($_POST['tcarm_lang']) ? $this->normalize_language_code(sanitize_text_field(wp_unslash($_POST['tcarm_lang']))) : '';
-        if ($this->should_add_lang_query($submit_lang)) {
-            $success_args['lang'] = $submit_lang;
-        }
-        if ($item) {
-            $success_args['tcarm_token'] = rawurlencode($this->create_lookup_token($item));
-        }
-        $success_url = add_query_arg($success_args, remove_query_arg(array('tcarm_submitted', 'tcarm_code', 'tcarm_token')));
-        wp_safe_redirect($success_url);
-        exit;
     }
 
     private function handle_frontend_edit_submit() {
@@ -145,6 +276,7 @@ trait TCARM_Shortcodes_Trait {
         // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Public edit submit reads sanitized token first to resolve the application before verifying the application-specific nonce.
         $token = isset($_POST['tcarm_token']) ? sanitize_text_field(wp_unslash($_POST['tcarm_token'])) : '';
         $item = $this->get_application_by_code($code);
+        $item = $item ? $this->applicant_fresh_application($item->id) : null;
         if (!$item || !$this->verify_access_token($item, $token)) {
             wp_die(esc_html__('Invalid request.', 'shinseiflow-application-review'));
         }
@@ -167,7 +299,7 @@ trait TCARM_Shortcodes_Trait {
             wp_die(esc_html__('Robot prevention verification failed.', 'shinseiflow-application-review'));
         }
         // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Application-specific nonce is verified above; the full edit payload is sanitized by sanitize_application_data().
-        $data = $this->sanitize_application_data($_POST);
+        $data = $this->sanitize_application_data($_POST, (int) $item->id);
         $request_uploads = array();
         $errors = array_merge($this->validate_application_data($data, false), $this->validate_consent_items_from_post());
         if (!$errors && $this->request_has_new_file_uploads() && !$this->check_frontend_upload_rate_limit($data)) {
@@ -181,7 +313,7 @@ trait TCARM_Shortcodes_Trait {
         if ($errors) {
             $this->cleanup_request_uploads($request_uploads);
             set_transient('tcarm_edit_errors_' . $item->application_code, $errors, 60);
-            $edit_error_args = array('tcarm_edit_error' => '1', 'tcarm_token' => rawurlencode($token));
+            $edit_error_args = array('tcarm_edit_error' => '1');
             $edit_lang = isset($_POST['tcarm_lang']) ? $this->normalize_language_code(sanitize_text_field(wp_unslash($_POST['tcarm_lang']))) : '';
             if ($this->should_add_lang_query($edit_lang)) {
                 $edit_error_args['lang'] = $edit_lang;
@@ -194,9 +326,18 @@ trait TCARM_Shortcodes_Trait {
             $this->log_blocked_submission('Resubmission', 'rate_limit', 'Repeated submissions in a short time', $data);
             wp_die(esc_html__('Too many submissions were made. Please wait a while and try again.', 'shinseiflow-application-review'));
         }
+        if (!$this->claim_attachment_uploads($data)) {
+            $this->cleanup_request_uploads($request_uploads);
+            wp_die(esc_html($this->attachment_error_text()));
+        }
+        $data = $this->migrate_application_attachments((int) $item->id, $data);
+        if ($this->attachment_commit_failed) {
+            $this->cleanup_request_uploads($request_uploads);
+            wp_die(esc_html($this->attachment_error_text()));
+        }
         global $wpdb;
         $update = array_merge($data, array(
-            'form_data_json' => wp_json_encode($data),
+            'form_data_json' => $this->submission_json($data, $item),
             'status' => 'pending',
             'reviewed_at' => null,
             'last_resubmitted_at' => current_time('mysql'),
@@ -205,12 +346,13 @@ trait TCARM_Shortcodes_Trait {
             'updated_at' => current_time('mysql'),
         ));
         $filtered_update = self::filter_db_data($update);
+        $access_revoked = strtolower($data['contact_email']) === strtolower($item->contact_email) || $this->revoke_applicant_access($item->id) === true;
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Required plugin-owned custom application table resubmission update; WordPress core APIs do not apply.
-        $updated_rows = $wpdb->update(self::table_name(), $filtered_update, array('id' => (int) $item->id), $this->application_db_formats_for($filtered_update), array('%d'));
+        $updated_rows = $access_revoked ? $wpdb->update(self::table_name(), $filtered_update, array('id' => (int) $item->id), $this->application_db_formats_for($filtered_update), array('%d')) : false;
         if ($updated_rows === false) {
             $this->cleanup_request_uploads($request_uploads);
-            set_transient('tcarm_edit_errors_' . $item->application_code, array(__('Could not update the application content.', 'shinseiflow-application-review')), 60);
-            $edit_error_args = array('tcarm_edit_error' => '1', 'tcarm_token' => rawurlencode($token));
+            set_transient('tcarm_edit_errors_' . $item->application_code, array($access_revoked ? __('Could not update the application content.', 'shinseiflow-application-review') : __('Applicant access could not be safely revoked. The operation was stopped. Please try again.', 'shinseiflow-application-review')), 60);
+            $edit_error_args = array('tcarm_edit_error' => '1');
             $edit_lang = isset($_POST['tcarm_lang']) ? $this->normalize_language_code(sanitize_text_field(wp_unslash($_POST['tcarm_lang']))) : '';
             if ($this->should_add_lang_query($edit_lang)) {
                 $edit_error_args['lang'] = $edit_lang;
@@ -220,12 +362,13 @@ trait TCARM_Shortcodes_Trait {
         }
         self::flush_application_cache();
         $updated = $this->get_application((int) $item->id);
+        $this->cleanup_replaced_attachments((int) $item->id);
         if ($updated) {
             $this->append_application_history((int) $item->id, 'resubmitted', 'Applicant');
             $settings = self::get_settings();
             $this->send_template_email($settings['recipient_email'], 'resubmitted', $updated, true);
         }
-        $edit_success_args = array('tcarm_edit_updated' => '1', 'tcarm_token' => rawurlencode($token));
+        $edit_success_args = array('tcarm_edit_updated' => '1');
         $edit_lang = isset($_POST['tcarm_lang']) ? $this->normalize_language_code(sanitize_text_field(wp_unslash($_POST['tcarm_lang']))) : '';
         if ($this->should_add_lang_query($edit_lang)) {
             $edit_success_args['lang'] = $edit_lang;
@@ -251,7 +394,8 @@ trait TCARM_Shortcodes_Trait {
         return $this->check_rate_limit_if_enabled('upload_email', strtolower($email), 3, 10 * MINUTE_IN_SECONDS);
     }
 
-    private function sanitize_application_data($source) {
+    private function sanitize_application_data($source, $application_id = 0) {
+        $this->attachment_context($application_id, $source);
         $fields = self::get_fields();
         $data = array();
         $this->invalid_radio_fields = array();
@@ -297,7 +441,7 @@ trait TCARM_Shortcodes_Trait {
             } elseif ($type === 'dropdown') {
                 $data[$key] = sanitize_title($raw);
             } elseif ($type === 'file') {
-                $data[$key] = isset($source[$key]) ? $this->sanitize_file_value(wp_unslash($source[$key])) : '';
+                $data[$key] = $this->sanitize_file_value($has_raw_value ? $raw : '', $key);
             } elseif ($type === 'email') {
                 $data[$key] = sanitize_email($raw);
             } elseif ($type === 'url') {
@@ -316,7 +460,7 @@ trait TCARM_Shortcodes_Trait {
     }
 
     private function validate_application_data($data, $validate_file_fields = true) {
-        $errors = array();
+        $errors = $this->attachment_validation_errors();
         $fields = self::get_fields();
         foreach ($fields as $key => $field) {
             $field = $this->apply_field_translation($field);
@@ -337,6 +481,7 @@ trait TCARM_Shortcodes_Trait {
                     $is_empty = false;
                 } elseif ($type === 'file') {
                     $is_empty = empty($this->decode_file_attachments(isset($data[$key]) ? $data[$key] : ''));
+                    if ($is_empty && (!TCARM_Attachment_Crypto::available() || (TCARM_Attachment_Storage::read(TCARM_Attachment_Storage::GUARD) !== null && !TCARM_Attachment_Storage::key()))) { $errors[] = $this->attachment_unavailable_text(); }
                 }
                 if ($is_empty) {
                     /* translators: %s: field label. */
@@ -509,6 +654,9 @@ trait TCARM_Shortcodes_Trait {
         $tags['button'] = array(
             'class' => true,
             'type' => true,
+            'name' => true,
+            'value' => true,
+            'formnovalidate' => true,
         );
         $tags['table'] = array(
             'class' => true,
@@ -614,29 +762,30 @@ trait TCARM_Shortcodes_Trait {
         return ob_get_clean();
     }
 
-    private function render_frontend_form($data = array(), $errors = array()) {
+    private function render_frontend_form($data = array(), $errors = array(), $consents = array()) {
+        $this->attachment_context(0);
         // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Public completion state is read-only and values are sanitized before display.
-        if (isset($_GET['tcarm_submitted']) && sanitize_text_field(wp_unslash($_GET['tcarm_submitted'])) === '1') {
+        if (!$errors && isset($_GET['tcarm_submitted']) && sanitize_text_field(wp_unslash($_GET['tcarm_submitted'])) === '1') {
             // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Public completion page displays sanitized redirected values after successful submission.
             $code = isset($_GET['tcarm_code']) ? sanitize_text_field(wp_unslash($_GET['tcarm_code'])) : '';
-            // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Public completion page preserves a signed lookup token for applicant navigation.
-            $token = isset($_GET['tcarm_token']) ? sanitize_text_field(wp_unslash($_GET['tcarm_token'])) : '';
-            $buttons = '';
-            if ($token) {
-                $buttons .= '<a class="tcarm-button-secondary tcarm-front-button tcarm-front-button--secondary" href="' . esc_url(add_query_arg(array('tcarm_token' => rawurlencode($token)), $this->get_frontend_page_url('status'))) . '">' . esc_html($this->t('common.check_status', 'Check application status')) . '</a>';
-            } else {
-                $buttons .= '<a class="tcarm-button-secondary tcarm-front-button tcarm-front-button--secondary" href="' . esc_url($this->get_frontend_page_url('status')) . '">' . esc_html($this->t('common.check_status', 'Check application status')) . '</a>';
+            $completion_description = $this->t('complete.received_description', 'A confirmation email has been sent. An administrator will review the content and contact you again.');
+            // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only notification disclaimer, not an authorization or delivery receipt.
+            if (isset($_GET['tcarm_notification_pending'])) {
+                $completion_description = __('The application has been saved. Notification delivery could not be confirmed. Contact the site administrator if needed.', 'shinseiflow-application-review');
             }
-            return '<div class="tcarm-front tcarm-frontend tcarm-front--result tcarm-frontend-result tcarm-complete-message"><div class="tcarm-form tcarm-front-form tcarm-complete-form">' . wp_kses($this->render_frontend_steps('complete'), $this->frontend_shortcode_allowed_tags()) . '<section class="tcarm-front-section tcarm-form-section tcarm-complete-section"><h2 class="tcarm-front-section-title tcarm-form-section-title">' . esc_html($this->t('complete.received_title', 'Application received')) . '</h2><p class="tcarm-application-number-box"><span class="tcarm-application-number-label">' . esc_html($this->t('common.application_number', 'Application Number')) . '：</span><strong class="tcarm-application-number">' . esc_html($code) . '</strong></p><p>' . esc_html($this->t('complete.received_description', 'A confirmation email has been sent. An administrator will review the content and contact you again.')) . '</p><div class="tcarm-actions tcarm-front-actions tcarm-result-actions tcarm-complete-actions">' . wp_kses($buttons, $this->frontend_shortcode_allowed_tags()) . '</div></section></div></div>';
+            $buttons = '<a class="tcarm-button-secondary tcarm-front-button tcarm-front-button--secondary" href="' . esc_url($this->applicant_page_url('status')) . '">' . esc_html($this->t('common.check_status', 'Check application status')) . '</a>';
+            return '<div class="tcarm-front tcarm-frontend tcarm-front--result tcarm-frontend-result tcarm-complete-message"><div class="tcarm-form tcarm-front-form tcarm-complete-form">' . wp_kses($this->render_frontend_steps('complete'), $this->frontend_shortcode_allowed_tags()) . '<section class="tcarm-front-section tcarm-form-section tcarm-complete-section"><h2 class="tcarm-front-section-title tcarm-form-section-title">' . esc_html($this->t('complete.received_title', 'Application received')) . '</h2><p class="tcarm-application-number-box"><span class="tcarm-application-number-label">' . esc_html($this->t('common.application_number', 'Application Number')) . '：</span><strong class="tcarm-application-number">' . esc_html($code) . '</strong></p><p>' . esc_html($completion_description) . '</p><div class="tcarm-actions tcarm-front-actions tcarm-result-actions tcarm-complete-actions">' . wp_kses($buttons, $this->frontend_shortcode_allowed_tags()) . '</div></section></div></div>';
         }
         $fields = self::get_fields();
         $settings = self::get_settings();
         if (empty($fields)) {
             return '<div class="tcarm-front tcarm-frontend tcarm-front--form tcarm-front-application-form tcarm-application-form-page tcarm-application-form"><div class="tcarm-form tcarm-front-form"><section class="tcarm-front-section tcarm-form-section"><p class="tcarm-front-notice tcarm-front-notice--info">' . esc_html__('No form fields have been configured.', 'shinseiflow-application-review') . '</p></section></div></div>';
         }
+        $this->submission_initialize_form();
         ob_start();
         ?>
         <div class="tcarm-front tcarm-frontend tcarm-front--form tcarm-front-application-form tcarm-application-form-page tcarm-application-form"><form class="tcarm-form" method="post" enctype="multipart/form-data">
+            <?php echo wp_kses($this->attachment_flow_field(), $this->frontend_shortcode_allowed_tags()); ?>
             <div class="tcarm-front-header tcarm-front-heading">
                 <h1 class="tcarm-front-title"><?php echo esc_html($this->t('form.title', 'Application')); ?></h1>
                 <p class="tcarm-front-description"><?php echo esc_html($this->t('form.description', 'Enter the required information, review it, and submit the application.')); ?></p>
@@ -651,7 +800,7 @@ trait TCARM_Shortcodes_Trait {
                 <div class="tcarm-message tcarm-front-notice tcarm-front-notice--error tcarm-error tcarm-alert tcarm-alert-error"><ul><?php foreach ($errors as $error): ?><li><?php echo esc_html($error); ?></li><?php endforeach; ?></ul></div>
             <?php endif; ?>
             <?php echo wp_kses($this->render_form_sections($fields, $data), $this->frontend_shortcode_allowed_tags()); ?>
-            <?php echo wp_kses($this->render_consent_items(), $this->frontend_shortcode_allowed_tags()); ?>
+            <?php echo wp_kses($this->render_consent_items($consents), $this->frontend_shortcode_allowed_tags()); ?>
             <?php echo wp_kses($this->render_turnstile_widget('form'), $this->frontend_shortcode_allowed_tags()); ?>
             <div class="tcarm-actions tcarm-front-actions tcarm-form-actions"><button type="submit" class="tcarm-button tcarm-front-button tcarm-front-button--primary tcarm-submit-button"><?php echo esc_html($this->t('common.review_input', 'Review your input')); ?></button> <a class="tcarm-button-secondary tcarm-front-button tcarm-front-button--secondary" href="<?php echo esc_url($this->get_frontend_page_url('top')); ?>"><?php echo esc_html($this->t('common.back', 'Back')); ?></a></div>
         </form></div>
@@ -750,7 +899,7 @@ trait TCARM_Shortcodes_Trait {
                 </select>
             <?php elseif ($type === 'file'): ?>
                 <?php $upload_settings = $this->upload_settings(); $accept = '.' . implode(',.', $upload_settings['extensions']); ?>
-                <?php if (!empty($value)): ?><input type="hidden" name="<?php echo esc_attr($key); ?>" value="<?php echo esc_attr($value); ?>"><?php echo wp_kses($this->render_file_value_html($value), $this->attachment_html_allowed_tags()); ?><?php endif; ?>
+                <?php if (!empty($value)): ?><input type="hidden" name="<?php echo esc_attr($key); ?>" value="<?php echo esc_attr($this->client_attachment_value($value)); ?>"><?php echo wp_kses($this->render_file_value_html($value), $this->attachment_html_allowed_tags()); ?><?php endif; ?>
                 <input class="tcarm-front-input tcarm-front-input--file tcarm-form-control" type="file" name="<?php echo esc_attr($key); ?>[]" accept="<?php echo esc_attr($accept); ?>" multiple data-tcarm-validate="file"<?php if ($required && empty($value)): ?> required<?php endif; ?>>
                 <p class="tcarm-file-help tcarm-field-help"><?php echo esc_html($this->t('form.upload_help_prefix', 'Allowed uploads')); ?>：<?php echo esc_html(implode(', ', $upload_settings['extensions'])); ?> ／ <?php echo esc_html($this->t('form.upload_help_max', 'Maximum')); ?> <?php echo esc_html(size_format($upload_settings['max_size'])); ?> ／ <?php echo esc_html($upload_settings['max_uploads']); ?> <?php echo esc_html($this->t('form.upload_help_until', 'files')); ?></p>
             <?php elseif ($type === 'date'): ?>
@@ -765,18 +914,24 @@ trait TCARM_Shortcodes_Trait {
     }
 
     private function render_confirm($data) {
+        $submission_field = $this->submission_confirm_fields($data);
+        if ($submission_field === '') {
+            return $this->render_frontend_form($data, array(__('This submission receipt is invalid, expired, or unavailable in this browser. No new application has been created by this retry.', 'shinseiflow-application-review')));
+        }
         $fields = self::get_fields();
         $settings = self::get_settings();
         ob_start();
         ?>
         <div class="tcarm-front tcarm-frontend tcarm-front--confirm tcarm-front-application-confirm tcarm-application-confirm-page"><form class="tcarm-form tcarm-confirm-form" method="post">
+            <?php echo wp_kses($submission_field, $this->frontend_shortcode_allowed_tags()); ?>
+            <?php echo wp_kses($this->attachment_flow_field(), $this->frontend_shortcode_allowed_tags()); ?>
             <div class="tcarm-front-header tcarm-front-heading">
                 <h1 class="tcarm-front-title"><?php echo esc_html($this->t('common.application_view', 'View Application Content')); ?></h1>
                 <p class="tcarm-front-description"><?php echo esc_html($this->t('confirm.description', 'Please review your information and submit it if everything is correct.')); ?></p>
             </div>
             <?php echo wp_kses($this->render_frontend_steps('confirm'), $this->frontend_shortcode_allowed_tags()); ?>
             <?php echo wp_kses($this->render_application_confirm_cards((object) $data), $this->frontend_shortcode_allowed_tags()); ?>
-            <?php foreach ($fields as $key => $field): $hidden_value = isset($data[$key]) ? $data[$key] : ''; ?>
+            <?php foreach ($fields as $key => $field): $hidden_value = isset($data[$key]) ? $data[$key] : ''; if (isset($field['type']) && $field['type'] === 'file') { $hidden_value = $this->client_attachment_value($hidden_value); } ?>
                 <?php if (isset($field['type']) && $field['type'] === 'checkbox_group'): ?>
                     <?php if (is_array($hidden_value)): foreach ($hidden_value as $selected_value): ?>
                         <input type="hidden" name="<?php echo esc_attr($key); ?>[]" value="<?php echo esc_attr($selected_value); ?>">
@@ -793,7 +948,7 @@ trait TCARM_Shortcodes_Trait {
             <?php if ($this->turnstile_enabled_for('form')): ?><input type="hidden" name="tcarm_turnstile_verified" value="<?php echo esc_attr(wp_create_nonce('tcarm_turnstile_verified_' . $this->application_data_hash($data))); ?>"><?php endif; ?>
             <input type="hidden" name="tcarm_lang" value="<?php echo esc_attr($this->current_language()); ?>">
             <input type="hidden" name="tcarm_final_submit" value="1">
-            <div class="tcarm-actions tcarm-front-actions tcarm-form-actions"><button type="button" class="tcarm-button-secondary tcarm-front-button tcarm-front-button--secondary" onclick="history.back();"><?php echo esc_html($this->t('common.edit_content', 'Edit')); ?></button> <button type="submit" class="tcarm-button tcarm-front-button tcarm-front-button--primary"><?php echo esc_html($this->t('common.submit', 'Submit')); ?></button></div>
+            <div class="tcarm-actions tcarm-front-actions tcarm-form-actions"><button type="submit" name="tcarm_back_to_form" value="1" class="tcarm-button-secondary tcarm-front-button tcarm-front-button--secondary" formnovalidate><?php echo esc_html($this->t('common.edit_content', 'Edit')); ?></button> <button type="submit" class="tcarm-button tcarm-front-button tcarm-front-button--primary"><?php echo esc_html($this->t('common.submit', 'Submit')); ?></button></div>
         </form></div>
         <?php
         return ob_get_clean();
@@ -827,18 +982,8 @@ trait TCARM_Shortcodes_Trait {
             return '<div class="tcarm-front tcarm-frontend tcarm-front--edit tcarm-front--result tcarm-complete-message tcarm-edit-complete-message"><div class="tcarm-form tcarm-front-form tcarm-complete-form tcarm-edit-complete-form">' . wp_kses($this->render_frontend_steps('complete'), $this->frontend_shortcode_allowed_tags()) . '<section class="tcarm-front-section tcarm-form-section tcarm-complete-section tcarm-edit-complete-section"><h2 class="tcarm-front-section-title tcarm-form-section-title">' . esc_html($this->t('complete.resubmitted_title', 'Resubmission received')) . '</h2><p class="tcarm-application-number-box"><span class="tcarm-application-number-label">' . esc_html($this->t('common.application_number', 'Application Number')) . '：</span><strong class="tcarm-application-number">' . esc_html($code) . '</strong></p><p>' . esc_html($this->t('complete.resubmitted_description', 'The content has been updated and returned to pending review.')) . '</p><div class="tcarm-actions tcarm-front-actions tcarm-result-actions tcarm-complete-actions">' . wp_kses($buttons, $this->frontend_shortcode_allowed_tags()) . '</div></section></div></div>';
         }
         $item = $this->resolve_frontend_application_from_request();
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Status lookup marker only renders a nonce-protected public lookup result block.
-        $status_lookup_requested = isset($_POST['tcarm_status_lookup']) ? sanitize_text_field(wp_unslash($_POST['tcarm_status_lookup'])) : '';
-        if (!$item && $status_lookup_requested !== '') {
-            check_admin_referer('tcarm_status_lookup', 'tcarm_status_nonce');
-            if (!$this->posted_honeypot_has_value()) {
-                $code = isset($_POST['application_code']) ? sanitize_text_field(wp_unslash($_POST['application_code'])) : '';
-                $email = isset($_POST['contact_email']) ? sanitize_email(wp_unslash($_POST['contact_email'])) : '';
-                $item = $this->get_application_by_code_email($code, $email);
-                if ($item) {
-                    return $this->render_frontend_redirect($this->build_frontend_url('edit', $item->application_code, $this->create_lookup_token($item)));
-                }
-            }
+        if (isset($_POST['tcarm_status_lookup']) || isset($_GET['tcarm_verify']) || isset($_POST['tcarm_auth_confirm'])) {
+            return $this->render_lookup_interface('edit');
         }
         if (!$item) {
             return $this->render_lookup_interface('edit');
@@ -847,6 +992,7 @@ trait TCARM_Shortcodes_Trait {
     }
 
     private function render_edit_form($item) {
+        $this->attachment_context((int) $item->id);
         $token = $this->current_lookup_token_for_item($item);
         if ($item->status !== 'rejected') {
             return '<div class="tcarm-front tcarm-frontend tcarm-front--edit"><div class="tcarm-message tcarm-front-notice tcarm-front-notice--error tcarm-error tcarm-alert tcarm-alert-error">' . esc_html($this->t('edit.cannot_edit', 'This application cannot be edited at this time.')) . '</div>' . wp_kses($this->render_application_summary($item, true), $this->frontend_shortcode_allowed_tags()) . '</div>';
@@ -854,6 +1000,7 @@ trait TCARM_Shortcodes_Trait {
         $errors = get_transient('tcarm_edit_errors_' . $item->application_code);
         delete_transient('tcarm_edit_errors_' . $item->application_code);
         $data = array_merge((array) $item, $this->get_application_extra_data($item));
+        if ($this->submission_metadata($item, false)) { $data['form_data_json'] = wp_json_encode($this->get_application_extra_data($item)); }
         $fields = self::get_fields();
         $settings = self::get_settings();
         ob_start();
@@ -874,6 +1021,7 @@ trait TCARM_Shortcodes_Trait {
             <?php if ($settings['honeypot_enabled'] === '1'): ?><div class="tcarm-hp" aria-hidden="true"><label>Website <input type="text" name="tcarm_website" value="" tabindex="-1" autocomplete="off"></label></div><?php endif; ?>
             <?php echo wp_kses($this->render_turnstile_widget('edit'), $this->frontend_shortcode_allowed_tags()); ?>
             <?php wp_nonce_field('tcarm_frontend_edit_' . $item->application_code, 'tcarm_nonce'); ?>
+            <?php echo wp_kses($this->attachment_flow_field(), $this->frontend_shortcode_allowed_tags()); ?>
             <input type="hidden" name="tcarm_form_loaded_at" value="<?php echo esc_attr(time()); ?>">
             <input type="hidden" name="tcarm_edit_final_submit" value="1">
             <input type="hidden" name="tcarm_lang" value="<?php echo esc_attr($this->current_language()); ?>">
@@ -886,48 +1034,10 @@ trait TCARM_Shortcodes_Trait {
     }
 
     public function handle_frontend_lookup_redirect() {
-        $request_method = isset($_SERVER['REQUEST_METHOD']) ? strtoupper(sanitize_text_field(wp_unslash($_SERVER['REQUEST_METHOD']))) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Lookup marker only detects the public lookup form; nonce is verified immediately below.
-        $status_lookup_requested = isset($_POST['tcarm_status_lookup']) ? sanitize_text_field(wp_unslash($_POST['tcarm_status_lookup'])) : '';
-        if (is_admin() || $request_method !== 'POST' || $status_lookup_requested === '') {
-            return;
+        $method = isset($_SERVER['REQUEST_METHOD']) ? strtoupper(sanitize_text_field(wp_unslash($_SERVER['REQUEST_METHOD']))) : '';
+        if (!is_admin() && $method === 'POST' && isset($_POST['tcarm_status_lookup'])) {
+            $this->process_applicant_lookup();
         }
-        if (!isset($_POST['tcarm_status_nonce']) || !wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['tcarm_status_nonce'])), 'tcarm_status_lookup')) {
-            return;
-        }
-        $mode = isset($_POST['tcarm_lookup_mode']) ? sanitize_key(wp_unslash($_POST['tcarm_lookup_mode'])) : 'status';
-        if (!in_array($mode, array('status', 'view', 'edit'), true)) {
-            $mode = 'status';
-        }
-        $settings = self::get_settings();
-        if ($settings['honeypot_enabled'] === '1' && $this->posted_honeypot_has_value()) {
-            return;
-        }
-        if ($settings['honeypot_enabled'] === '1' && $this->is_too_fast_submission()) {
-            return;
-        }
-        if ($this->turnstile_enabled_for('status') && !$this->verify_turnstile_response()) {
-            return;
-        }
-        if (!$this->check_rate_limit_if_enabled('lookup_ip', $this->get_request_ip(), 20, 10 * MINUTE_IN_SECONDS)) {
-            return;
-        }
-        $code = isset($_POST['application_code']) ? sanitize_text_field(wp_unslash($_POST['application_code'])) : '';
-        $email = isset($_POST['contact_email']) ? sanitize_email(wp_unslash($_POST['contact_email'])) : '';
-        if ($code === '' || $email === '') {
-            return;
-        }
-        $item = $this->get_application_by_code_email($code, $email);
-        if (!$item) {
-            return;
-        }
-        $lookup_lang = isset($_POST['tcarm_lang']) ? $this->normalize_language_code(sanitize_text_field(wp_unslash($_POST['tcarm_lang']))) : '';
-        if ($lookup_lang !== '') {
-            $this->current_frontend_lang = $lookup_lang;
-        }
-        $url = add_query_arg(array('tcarm_token' => rawurlencode($this->create_lookup_token($item))), $this->get_frontend_page_url($mode));
-        wp_safe_redirect($url);
-        exit;
     }
 
     private function render_frontend_redirect($url) {
@@ -945,42 +1055,20 @@ trait TCARM_Shortcodes_Trait {
     }
 
     private function render_lookup_interface($mode = 'status') {
-        $message = '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Public applicant lookup links use signed tokens or code/token validation instead of WordPress nonces.
-        $has_lookup_token = (isset($_GET['tcarm_token']) && sanitize_text_field(wp_unslash($_GET['tcarm_token'])) !== '') || ((isset($_GET['code']) && sanitize_text_field(wp_unslash($_GET['code'])) !== '') && (isset($_GET['token']) && sanitize_text_field(wp_unslash($_GET['token'])) !== ''));
-        $item = $this->resolve_frontend_application_from_request();
-        if ($has_lookup_token && !$item) {
-            $message = $this->token_expired_notice();
+        $this->applicant_access_headers();
+        if (isset($_GET['tcarm_verify']) || isset($_POST['tcarm_auth_confirm'])) {
+            return $this->render_applicant_access_screen($mode);
         }
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Lookup marker only detects the public lookup form; nonce is verified immediately below.
-        $status_lookup_requested = isset($_POST['tcarm_status_lookup']) ? sanitize_text_field(wp_unslash($_POST['tcarm_status_lookup'])) : '';
-        if ($status_lookup_requested !== '') {
-            check_admin_referer('tcarm_status_lookup', 'tcarm_status_nonce');
-            if (!$this->check_rate_limit_if_enabled('lookup_ip', $this->get_request_ip(), 20, 10 * MINUTE_IN_SECONDS)) {
-                $this->log_blocked_submission('Application status lookup', 'rate_limit', 'Repeated searches in a short time', $this->extract_contact_from_post());
-                $message = '<div class="tcarm-message tcarm-front-notice tcarm-front-notice--error tcarm-error tcarm-alert tcarm-alert-error">' . esc_html($this->t('status.retry_later', 'Please wait a while and try again.')) . '</div>';
-            } elseif ($this->turnstile_enabled_for('status') && !$this->verify_turnstile_response()) {
-                $this->log_blocked_submission('Application status lookup', 'turnstile_failed', 'Turnstile verification failed', $this->extract_contact_from_post());
-                $message = '<div class="tcarm-message tcarm-front-notice tcarm-front-notice--error tcarm-error tcarm-alert tcarm-alert-error">' . esc_html($this->t('status.turnstile_failed', 'Robot prevention verification failed. Please try again.')) . '</div>';
-            } elseif (self::get_settings()['honeypot_enabled'] === '1' && $this->posted_honeypot_has_value()) {
-                $this->log_blocked_submission('Application status lookup', 'honeypot', 'Hidden field was filled in', $this->extract_contact_from_post());
-                $message = '<div class="tcarm-message tcarm-front-notice tcarm-front-notice--error tcarm-error tcarm-alert tcarm-alert-error">' . esc_html($this->t('status.not_found', 'No matching application was found.')) . '</div>';
-            } elseif (self::get_settings()['honeypot_enabled'] === '1' && $this->is_too_fast_submission()) {
-                $this->log_blocked_submission('Application status lookup', 'too_fast', 'Submission time was too short', $this->extract_contact_from_post());
-                $message = '<div class="tcarm-message tcarm-front-notice tcarm-front-notice--error tcarm-error tcarm-alert tcarm-alert-error">' . esc_html($this->t('status.retry_later', 'Please wait a while and try again.')) . '</div>';
-            } else {
-                $code = isset($_POST['application_code']) ? sanitize_text_field(wp_unslash($_POST['application_code'])) : '';
-                $email = isset($_POST['contact_email']) ? sanitize_email(wp_unslash($_POST['contact_email'])) : '';
-                $item = $this->get_application_by_code_email($code, $email);
-                if ($item) {
-                    $lookup_token = $this->create_lookup_token($item);
-                    $lookup_lang = isset($_POST['tcarm_lang']) ? $this->normalize_language_code(sanitize_text_field(wp_unslash($_POST['tcarm_lang']))) : '';
-                    if ($lookup_lang !== '') { $this->current_frontend_lang = $lookup_lang; }
-                    return $this->render_frontend_redirect(add_query_arg(array('tcarm_token' => rawurlencode($lookup_token)), $this->get_frontend_page_url($mode)));
-                }
-                $this->log_blocked_submission('Application status lookup', 'not_found', 'No matching application', $this->extract_contact_from_post());
-                $message = '<div class="tcarm-message tcarm-front-notice tcarm-front-notice--error tcarm-error tcarm-alert tcarm-alert-error">' . esc_html($this->t('status.not_found', 'No matching application was found.')) . '</div>';
+        if (isset($_POST['tcarm_status_lookup'])) {
+            $this->process_applicant_lookup();
+            if ($this->applicant_lookup_pending) {
+                return $this->render_applicant_access_screen($mode);
             }
+        }
+        $message = $this->applicant_lookup_error !== '' ? '<div class="tcarm-message tcarm-front-notice tcarm-front-notice--error">' . esc_html($this->applicant_lookup_error) . '</div>' : '';
+        $item = isset($_GET['tcarm_lookup_new']) || isset($_POST['tcarm_status_lookup']) ? null : $this->resolve_frontend_application_from_request();
+        if (!$item && (isset($_GET['tcarm_token']) || isset($_GET['token']))) {
+            $message = $this->token_expired_notice();
         }
         ob_start();
         ?>
@@ -990,21 +1078,14 @@ trait TCARM_Shortcodes_Trait {
             <?php echo wp_kses($this->render_application_summary($item, $mode === 'view'), $this->frontend_shortcode_allowed_tags()); ?>
             <?php if ($mode === 'status') { echo wp_kses($this->render_frontend_download_files($item), $this->frontend_shortcode_allowed_tags()); } ?>
             <?php echo wp_kses($this->render_frontend_action_buttons($item, $mode), $this->frontend_shortcode_allowed_tags()); ?>
-        <?php elseif (in_array($mode, array('view', 'edit'), true)): ?>
-            <div class="tcarm-message tcarm-front-notice tcarm-front-notice--info tcarm-info tcarm-alert tcarm-alert-info">
-                <h2><?php echo esc_html($mode === 'view' ? $this->t('status.view_empty_title', 'Submitted Content Review') : $this->t('status.edit_empty_title', 'Edit and Resubmit')); ?></h2>
-                <p><?php echo esc_html($mode === 'view' ? $this->t('status.view_empty_description', 'To view submitted content, access it from the application status page.') : $this->t('status.edit_empty_description', 'Please edit and resubmit from the application status page.')); ?></p>
-                <div class="tcarm-actions tcarm-front-actions">
-                    <a class="tcarm-button-secondary tcarm-front-button tcarm-front-button--secondary" href="<?php echo esc_url($this->get_frontend_page_url('status')); ?>"><?php echo esc_html($this->t('common.check_status', 'Check application status')); ?></a>
-                </div>
-            </div>
         <?php else: ?>
             <form class="tcarm-form tcarm-front-form tcarm-front-card tcarm-status-search-form" method="post">
                 <div class="tcarm-front-header tcarm-front-heading">
                     <h1 class="tcarm-front-title"><?php echo esc_html($this->t('common.application_status_check', 'Check Application Status')); ?></h1>
-                    <p class="tcarm-front-description"><?php echo esc_html($this->t('status.lookup_description', 'Enter your application number and email address to check the current review status.')); ?></p>
+                    <p class="tcarm-front-description"><?php echo esc_html($this->access_text('lookup_description')); ?></p>
                 </div>
                 <?php wp_nonce_field('tcarm_status_lookup', 'tcarm_status_nonce'); ?>
+                <input type="hidden" name="tcarm_access_csrf" value="<?php echo esc_attr($this->applicant_csrf('lookup')); ?>">
                 <input type="hidden" name="tcarm_status_lookup" value="1">
                 <input type="hidden" name="tcarm_lookup_mode" value="<?php echo esc_attr($mode); ?>">
                 <input type="hidden" name="tcarm_lang" value="<?php echo esc_attr($this->current_language()); ?>">
@@ -1118,7 +1199,24 @@ trait TCARM_Shortcodes_Trait {
         $expires = isset($_GET['expires']) ? absint(wp_unslash($_GET['expires'])) : 0;
         // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Secure download endpoint validates signed token, expiry, approval status, and file path.
         $token = isset($_GET['token']) ? sanitize_text_field(wp_unslash($_GET['token'])) : '';
-        $item = $application_id ? $this->get_application($application_id) : null;
+        $this->applicant_access_headers();
+        $item = $application_id ? $this->applicant_fresh_application($application_id) : null;
+        if (!$this->applicant_has_access($item)) {
+            $this->applicant_browser_secret(true);
+            $browser = $this->applicant_browser_secret();
+            if ($browser !== '' && $item && $item->status === 'approved' && $this->verify_download_token($item, $file_key, $expires, $token) && $this->applicant_rate_limit('download_return_site', 'site', 100, 10 * MINUTE_IN_SECONDS) && $this->applicant_rate_limit('download_return', $this->get_request_ip(), 20, 10 * MINUTE_IN_SECONDS)) {
+                $pending = $this->applicant_store_record('return', array(
+                    'application_id' => $application_id,
+                    'browser_hash' => hash('sha256', $browser),
+                    'download' => array('file' => $file_key, 'expires' => $expires),
+                ), 15 * MINUTE_IN_SECONDS);
+                if ($pending !== '') {
+                    $this->applicant_cookie('tcarm_applicant_return', $pending, time() + 15 * MINUTE_IN_SECONDS);
+                }
+            }
+            wp_safe_redirect(add_query_arg('tcarm_lookup_new', '1', $this->applicant_page_url('status')), 303);
+            exit;
+        }
         if (!$item || $item->status !== 'approved' || $file_key === '' || !$this->verify_download_token($item, $file_key, $expires, $token)) {
             status_header(403);
             wp_die(esc_html__('This file cannot be downloaded.', 'shinseiflow-application-review'));
@@ -1183,7 +1281,7 @@ trait TCARM_Shortcodes_Trait {
             $buttons[] = '<a class="tcarm-button-secondary tcarm-front-button tcarm-front-button--secondary" href="' . esc_url($this->build_frontend_url('status', $item->application_code, $token)) . '">' . esc_html($this->t('common.back_to_status', 'Back to application status')) . '</a>';
         }
         if ($context === 'status') {
-            $buttons[] = '<a class="tcarm-button-secondary tcarm-front-button tcarm-front-button--secondary" href="' . esc_url($this->get_frontend_page_url('status')) . '">' . esc_html($this->t('common.check_other_status', 'Check another application status')) . '</a>';
+            $buttons[] = '<a class="tcarm-button-secondary tcarm-front-button tcarm-front-button--secondary" href="' . esc_url(add_query_arg('tcarm_lookup_new', '1', $this->applicant_page_url('status'))) . '">' . esc_html($this->t('common.check_other_status', 'Check another application status')) . '</a>';
         }
         return '<div class="tcarm-actions tcarm-front-actions tcarm-status-actions">' . wp_kses(implode('', $buttons), $this->frontend_shortcode_allowed_tags()) . '</div>';
     }
@@ -1203,6 +1301,7 @@ trait TCARM_Shortcodes_Trait {
     }
 
     private function render_application_summary($item, $show_full = true) {
+        $this->attachment_context((int) $item->id);
         $token = $this->create_access_token($item);
         ob_start();
         ?>
@@ -1245,6 +1344,7 @@ trait TCARM_Shortcodes_Trait {
     }
 
     private function render_application_table($item, $include_meta = true) {
+        $this->attachment_context(isset($item->id) ? (int) $item->id : 0);
         $fields = self::get_fields();
         ob_start();
         ?>
@@ -1316,100 +1416,50 @@ trait TCARM_Shortcodes_Trait {
         return $this->add_lang_to_url(home_url('/'), $lang);
     }
 
-    private function build_frontend_url($type, $code, $token) {
-        $token = $token ? $token : '';
-        return add_query_arg(array(
-            'tcarm_token' => rawurlencode($token),
-        ), $this->get_frontend_page_url($type));
+    private function build_frontend_url($type, $code = '', $token = '') {
+        // Applicant credentials are never transported by navigation URLs.
+        return $this->applicant_page_url($type);
     }
 
     private function create_access_token($item) {
-        return hash_hmac('sha256', $item->application_code . '|' . strtolower($item->contact_email), wp_salt('auth'));
+        // Legacy HMAC credentials no longer grant access.
+        return '';
     }
 
     private function create_lookup_token($item) {
-        $token = 'mla_' . wp_generate_password(32, false, false);
-        $payload = array(
-            'application_id' => (int) $item->id,
-            'email_hash' => hash_hmac('sha256', strtolower($item->contact_email), wp_salt('auth')),
-            'created_at' => time(),
-        );
-        set_transient('tcarm_lookup_token_' . $token, $payload, HOUR_IN_SECONDS);
-        return $token;
+        // Compatibility only: cannot mint access without a verified session.
+        return $this->current_lookup_token_for_item($item);
     }
 
     private function get_lookup_token_payload($token) {
-        $token = sanitize_text_field((string) $token);
-        if ($token === '' || strpos($token, 'mla_') !== 0) {
-            return false;
-        }
-        $payload = get_transient('tcarm_lookup_token_' . $token);
-        return is_array($payload) ? $payload : false;
+        return false;
     }
 
     private function verify_access_token($item, $token) {
-        $token = (string) $token;
-        if ($token === '') {
-            return false;
-        }
-        $payload = $this->get_lookup_token_payload($token);
-        if ($payload && !empty($payload['application_id']) && (int) $payload['application_id'] === (int) $item->id) {
-            return true;
-        }
-        // Backward compatibility for older links generated before v0.1.34.
-        return hash_equals($this->create_access_token($item), $token);
+        $expected = $this->current_lookup_token_for_item($item);
+        return $expected !== '' && is_string($token) && hash_equals($expected, $token);
     }
 
     private function resolve_frontend_application_from_request() {
-        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Public applicant links are authenticated by signed lookup token or legacy code/token validation.
-        $lookup_token = isset($_GET['tcarm_token']) ? sanitize_text_field(wp_unslash($_GET['tcarm_token'])) : '';
-        if ($lookup_token) {
-            $payload = $this->get_lookup_token_payload($lookup_token);
-            if (!$payload || empty($payload['application_id'])) {
-                return null;
-            }
-            $item = $this->get_application((int) $payload['application_id']);
-            if (!$item) {
-                return null;
-            }
-            $expected = hash_hmac('sha256', strtolower($item->contact_email), wp_salt('auth'));
-            if (empty($payload['email_hash']) || !hash_equals($expected, (string) $payload['email_hash'])) {
-                return null;
-            }
-            return $item;
-        }
-
-        // Legacy support: /page/?code=...&token=...
-        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Legacy applicant links are authenticated by application code and access token.
-        $code = isset($_GET['code']) ? sanitize_text_field(wp_unslash($_GET['code'])) : '';
-        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Legacy applicant links are authenticated by application code and access token.
-        $token = isset($_GET['token']) ? sanitize_text_field(wp_unslash($_GET['token'])) : '';
-        if (!$code || !$token) {
+        // Old mla_ and code/token links never authenticate applicants.
+        if (isset($_GET['tcarm_token']) || isset($_GET['token'])) {
             return null;
         }
-        $item = $this->get_application_by_code($code);
-        if (!$item || !$this->verify_access_token($item, $token)) {
-            return null;
-        }
-        return $item;
+        $item = $this->applicant_current_session();
+        $requested = isset($_GET['tcarm_app']) ? absint($_GET['tcarm_app']) : 0;
+        return $item && (!$requested || $requested === (int) $item->id) ? $item : null;
     }
 
     private function current_lookup_token_for_item($item) {
-        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Public applicant navigation preserves a signed lookup token and does not require a WordPress nonce.
-        $token = isset($_GET['tcarm_token']) ? sanitize_text_field(wp_unslash($_GET['tcarm_token'])) : '';
-        if ($token && $this->verify_access_token($item, $token)) {
-            return $token;
+        if (!$this->applicant_has_access($item)) {
+            return '';
         }
-        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Posted lookup token is used only to preserve applicant navigation after nonce-protected frontend form posts.
-        $posted = isset($_POST['tcarm_token']) ? sanitize_text_field(wp_unslash($_POST['tcarm_token'])) : '';
-        if ($posted && $this->verify_access_token($item, $posted)) {
-            return $posted;
-        }
-        return $this->create_lookup_token($item);
+        // Form-only CSRF proof, not a standalone access token.
+        return hash_hmac('sha256', 'edit|' . (int) $item->id, wp_unslash($_COOKIE['tcarm_applicant_session']));
     }
 
     private function token_expired_notice() {
-        return '<div class="tcarm-message tcarm-front-notice tcarm-front-notice--warning tcarm-warning tcarm-alert tcarm-alert-warning"><p>' . esc_html($this->t('status.token_expired', 'The confirmation link has expired. Please enter your application number and email address to check again.')) . '</p></div>';
+        return '<div class="tcarm-message tcarm-front-notice tcarm-front-notice--warning"><p>' . esc_html($this->access_text('invalid_body')) . '</p></div>';
     }
 
     private function get_application_by_code($code) {

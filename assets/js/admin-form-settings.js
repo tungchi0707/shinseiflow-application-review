@@ -209,8 +209,89 @@
       $required.closest('.tcarm-consent-required').toggleClass('is-disabled', $required.prop('disabled'));
     });
   }
+  var nextChoiceRowId = 0;
+  function temporaryChoiceId(){ return 'temporary:' + (++nextChoiceRowId); }
   function dropdownChoiceRow(name, index){
-    return '<div class="tcarm-dropdown-choice-row"><input type="text" name="'+name+'[choices]['+index+'][label]" value="" placeholder="'+escAttr(t('displayName', 'Display name'))+'"><input type="text" name="'+name+'[choices]['+index+'][value]" value="" placeholder="'+escAttr(t('savedValue', 'Saved value'))+'"><button type="button" class="button tcarm-remove-dropdown-choice">'+escHtml(t('remove', 'Delete'))+'</button></div>';
+    return '<div class="tcarm-dropdown-choice-row" data-tcarm-choice-id="'+temporaryChoiceId()+'"><span class="tcarm-choice-drag" title="'+escAttr(t('dragToSort', 'Drag to reorder'))+'" aria-hidden="true">\u2630</span><input type="hidden" name="'+name+'[choices]['+index+'][_original_value]" value=""><input type="text" name="'+name+'[choices]['+index+'][label]" value="" placeholder="'+escAttr(t('displayName', 'Display name'))+'"><input type="text" name="'+name+'[choices]['+index+'][value]" value="" placeholder="'+escAttr(t('savedValue', 'Saved value'))+'"><button type="button" class="button tcarm-remove-dropdown-choice">'+escHtml(t('remove', 'Delete'))+'</button></div>';
+  }
+  function choiceFieldRows(fieldKey){
+    return $('.tcarm-field-translation-row[data-tcarm-choice-field]').filter(function(){
+      return $(this).attr('data-tcarm-choice-field') === fieldKey;
+    });
+  }
+  function syncChoiceTranslations($card){
+    var fieldKey = $card.attr('data-field');
+    var $form = $card.closest('form');
+    var baseName = String($card.find('.tcarm-field-control-label input').attr('name') || '').replace(/\[label\]$/, '');
+    var label = $card.find('.tcarm-field-control-label input').val() || '';
+    var isChoice = /^(dropdown|radio|checkbox_group)$/.test($card.find('select[name$="[type]"]').val());
+    var $choices = $card.find('.tcarm-dropdown-choice-list > .tcarm-dropdown-choice-row');
+    $choices.each(function(index){
+      var $row = $(this);
+      if (!$row.attr('data-tcarm-choice-id')) $row.attr('data-tcarm-choice-id', temporaryChoiceId());
+      if (!$row.find('input[name$="[_original_value]"]').length) {
+        $('<input type="hidden">').attr('name', baseName+'[choices]['+index+'][_original_value]').val('').appendTo($row);
+      }
+      if (!$row.find('.tcarm-choice-drag').length) {
+        $('<span class="tcarm-choice-drag" aria-hidden="true">\u2630</span>').attr('title', t('dragToSort', 'Drag to reorder')).prependTo($row);
+      }
+      $row.find('input[name]').each(function(){
+        var suffix = String($(this).attr('name')).slice(baseName.length);
+        $(this).attr('name', baseName + suffix.replace(/^\[choices\]\[[^\]]+\]/, '[choices]['+index+']'));
+      });
+    });
+    $card.closest('.tcarm-form-settings-editor-panel').find('.tcarm-form-field-lang-panel').each(function(){
+      var $panel = $(this), lang = $panel.attr('data-tcarm-form-field-panel');
+      if (!lang || lang === 'ja') return;
+      var $field = choiceFieldRows(fieldKey).filter(function(){ return $.contains($panel[0], this); });
+      if (!$field.length && isChoice) {
+        $field = $('<div class="tcarm-field-translation-row tcarm-choice-only-field"><div class="tcarm-field-translation-source"><strong></strong><code></code></div><div class="tcarm-field-translation-controls"></div></div>').attr('data-tcarm-choice-field', fieldKey);
+        $field.find('strong').text(label);
+        $field.find('code').text(fieldKey);
+        var section = $card.closest('.tcarm-section-group').attr('data-section');
+        var $section = $panel.find('.tcarm-field-translation-section').filter(function(){ return $(this).attr('data-tcarm-choice-section') === section; });
+        if (!$section.length) {
+          $section = $('<div class="tcarm-field-translation-section"><h3></h3></div>').attr('data-tcarm-choice-section', section);
+          $section.find('h3').text($card.closest('.tcarm-section-group').find('.tcarm-section-title-text').first().text());
+          $panel.find('.tcarm-field-translation-list').append($section);
+        }
+        $section.children('.tcarm-empty-section').hide();
+        $section.append($field);
+      }
+      var $group = $field.find('.tcarm-choice-translations');
+      if (!$group.length && isChoice) {
+        $group = $('<div class="tcarm-choice-translations"><h4></h4><div class="tcarm-choice-translation-list"></div></div>');
+        $group.find('h4').text($form.attr('data-choice-heading'));
+        $field.find('.tcarm-field-translation-controls').append($group);
+      }
+      $group.toggle(isChoice);
+      $group.find('input').prop('disabled', !isChoice);
+      if (!isChoice) return;
+      var $list = $group.find('.tcarm-choice-translation-list'), kept = [];
+      $choices.each(function(index){
+        var $source = $(this), id = $source.attr('data-tcarm-choice-id');
+        var original = $source.find('input[name$="[label]"]').val() || '';
+        var value = $source.find('input[name$="[value]"]').val() || '';
+        var $row = $list.children().filter(function(){ return $(this).attr('data-tcarm-choice-id') === id; });
+        if (!$row.length) {
+          $row = $('<div class="tcarm-choice-translation-row"><div class="tcarm-choice-translation-reference"><span></span><span></span></div><label><input class="tcarm-choice-translation-input" type="text"></label></div>').attr('data-tcarm-choice-id', id);
+          $row.find('.tcarm-choice-translation-reference > span').eq(0).text($form.attr('data-choice-original')+': ').append('<span class="tcarm-choice-original-label"></span>');
+          $row.find('.tcarm-choice-translation-reference > span').eq(1).text($form.attr('data-choice-value')+': ').append('<code class="tcarm-choice-shared-value"></code>');
+          $row.find('label').prepend(document.createTextNode($form.attr('data-choice-translated')));
+        }
+        $row.find('.tcarm-choice-original-label').text(original);
+        $row.find('.tcarm-choice-shared-value').text(value);
+        $row.find('input').attr('name', baseName+'[choices]['+index+'][translations]['+lang+'][label]').attr('placeholder', original);
+        $list.append($row);
+        kept.push($row[0]);
+      });
+      $list.children().each(function(){ if (kept.indexOf(this) === -1) $(this).remove(); });
+    });
+    var $list = $card.find('.tcarm-dropdown-choice-list');
+    if (!$list.data('tcarm-choice-sortable')) {
+      $list.data('tcarm-choice-sortable', 1).sortable({items: '> .tcarm-dropdown-choice-row', handle: '.tcarm-choice-drag', update: function(){ syncChoiceTranslations($card); }});
+    }
+    $card.find('.tcarm-dropdown-settings').removeAttr('data-next-choice-index');
   }
   function nextDropdownChoiceIndex($settings){
     var next = parseInt($settings.attr('data-next-choice-index'), 10);
@@ -249,9 +330,11 @@
 
     initSortables();
     toggleDropdownSettings($(document));
+    $('.tcarm-mini-field-card').each(function(){ syncChoiceTranslations($(this)); });
     updateConsentRequiredState($(document));
     $('.tcarm-form-settings-form').off('submit.tcarmFormOrder').on('submit.tcarmFormOrder', function(){
       renumberSections();
+      $('.tcarm-mini-field-card').each(function(){ syncChoiceTranslations($(this)); });
     });
     $(document).on('click', '.tcarm-add-section-main', function(e){
       e.preventDefault();
@@ -278,9 +361,11 @@
       initSortables();
       renumberFields($group);
       toggleDropdownSettings($body.find('.tcarm-mini-field-card').last());
+      syncChoiceTranslations($body.find('.tcarm-mini-field-card').last());
     });
     $(document).on('change', '.tcarm-mini-field-card select[name$="[type]"]', function(){
       toggleDropdownSettings($(this).closest('.tcarm-mini-field-card'));
+      syncChoiceTranslations($(this).closest('.tcarm-mini-field-card'));
     });
     $(document).on('change', '.tcarm-consent-show-checkbox-input', function(){
       updateConsentRequiredState($(this).closest('.tcarm-consent-group'));
@@ -293,15 +378,20 @@
       var baseName = nameAttr.replace(/\[label\]$/, '');
       var index = nextDropdownChoiceIndex($settings);
       $settings.find('.tcarm-dropdown-choice-list').append(dropdownChoiceRow(baseName, index));
+      syncChoiceTranslations($card);
     });
     $(document).on('click', '.tcarm-remove-dropdown-choice', function(e){
       e.preventDefault();
       var $list = $(this).closest('.tcarm-dropdown-choice-list');
       if ($list.find('.tcarm-dropdown-choice-row').length <= 1) {
-        $(this).closest('.tcarm-dropdown-choice-row').find('input').val('');
-        return;
+        $(this).closest('.tcarm-dropdown-choice-row').attr('data-tcarm-choice-id', temporaryChoiceId()).find('input').val('');
+      } else {
+        $(this).closest('.tcarm-dropdown-choice-row').remove();
       }
-      $(this).closest('.tcarm-dropdown-choice-row').remove();
+      syncChoiceTranslations($list.closest('.tcarm-mini-field-card'));
+    });
+    $(document).on('input', '.tcarm-dropdown-choice-row input[type="text"], .tcarm-field-control-label input', function(){
+      syncChoiceTranslations($(this).closest('.tcarm-mini-field-card'));
     });
     $(document).on('click', '.tcarm-delete-field', function(e){
       e.preventDefault();
@@ -310,6 +400,7 @@
       if (!window.confirm(t('deleteFieldConfirm', 'Delete this field?'))) return;
       var $group = $card.closest('.tcarm-section-group');
       $card.find('.tcarm-delete-field-input').val('1').each(function(){ keepDeleteMarker($(this)); });
+      choiceFieldRows($card.attr('data-field')).find('.tcarm-choice-translations').remove();
       $card.remove();
       updateEmptySection($group);
       renumberSections();
@@ -323,6 +414,7 @@
       var message = hasFields ? t('deleteSectionWithFieldsConfirm', 'Fields in this section will also be deleted. Continue?') : t('deleteSectionConfirm', 'Delete this section?');
       if (!window.confirm(message)) return;
       $group.find('.tcarm-delete-field-input').val('1').each(function(){ keepDeleteMarker($(this)); });
+      $group.find('.tcarm-mini-field-card').each(function(){ choiceFieldRows($(this).attr('data-field')).find('.tcarm-choice-translations').remove(); });
       $group.find('.tcarm-delete-section-input').val('1').each(function(){ keepDeleteMarker($(this)); });
       $group.remove();
       renumberSections();

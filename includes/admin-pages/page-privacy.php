@@ -8,17 +8,18 @@ trait TCARM_Admin_Page_Privacy_Trait {
         $settings = self::get_settings();
         $this->open_admin_wrap(__('Personal Information and Data Storage', 'shinseiflow-application-review'));
         ?>
-            <form method="post" action="options.php" class="tcarm-basic-settings-form tcarm-admin-privacy-settings-page tcarm-admin-settings-page">
-                <?php settings_fields('tcarm_settings_group'); ?>
-                <input type="hidden" name="<?php echo esc_attr(self::OPTION_SETTINGS); ?>[_partial]" value="1">
-
+            <div class="tcarm-basic-settings-form tcarm-admin-privacy-settings-page tcarm-admin-settings-page">
                 <?php
                 $this->render_privacy_data_retention_notice_card();
                 $this->render_uninstall_data_policy_card($settings);
+                $this->render_attachment_security_card();
                 ?>
-
-                <?php submit_button(__('Save Settings', 'shinseiflow-application-review')); ?>
-            </form>
+                <form id="tcarm-privacy-settings-form" method="post" action="options.php">
+                    <?php settings_fields('tcarm_settings_group'); ?>
+                    <input type="hidden" name="<?php echo esc_attr(self::OPTION_SETTINGS); ?>[_partial]" value="1">
+                    <?php submit_button(__('Save Settings', 'shinseiflow-application-review')); ?>
+                </form>
+            </div>
         </div>
         <?php
     }
@@ -83,7 +84,7 @@ trait TCARM_Admin_Page_Privacy_Trait {
             <div class="tcarm-settings-card-body">
                 <div class="tcarm-settings-row-list">
                     <label class="tcarm-settings-check">
-                        <input type="checkbox" name="<?php echo esc_attr(self::OPTION_SETTINGS); ?>[delete_data_on_uninstall]" value="1" <?php checked($delete_data_on_uninstall, '1'); ?>>
+                        <input type="checkbox" form="tcarm-privacy-settings-form" name="<?php echo esc_attr(self::OPTION_SETTINGS); ?>[delete_data_on_uninstall]" value="1" <?php checked($delete_data_on_uninstall, '1'); ?>>
                         <?php echo esc_html__('Delete plugin data on uninstall', 'shinseiflow-application-review'); ?>
                     </label>
                     <p class="description"><?php echo esc_html__('When enabled, settings data and application-related data saved by this plugin are deleted when the plugin is deleted from the WordPress admin screen. Deactivating the plugin alone does not delete data. Files in the media library and notification email template bodies are not included in automatic deletion.', 'shinseiflow-application-review'); ?></p>

@@ -334,7 +334,7 @@ trait TCARM_Translations_Trait {
             'steps.step3.title' => 'Submission Complete',
             'steps.step4.label' => 'STEP 4',
             'steps.step4.title' => 'Admin Review',
-        );
+        ) + self::applicant_access_strings('en') + self::attachment_translation_strings('en');
     }
 
     private static function default_japanese_translation_strings() {
@@ -411,7 +411,7 @@ trait TCARM_Translations_Trait {
             'steps.step3.title' => '送信完了',
             'steps.step4.label' => 'STEP 4',
             'steps.step4.title' => '管理者審査',
-        );
+        ) + self::applicant_access_strings('ja') + self::attachment_translation_strings('ja');
     }
 
     private static function default_traditional_chinese_translation_strings() {
@@ -488,7 +488,7 @@ trait TCARM_Translations_Trait {
             'steps.step3.title' => '送出完成',
             'steps.step4.label' => 'STEP 4',
             'steps.step4.title' => '管理員審核',
-        );
+        ) + self::applicant_access_strings('zh-Hant') + self::attachment_translation_strings('zh-Hant');
     }
 
     private static function default_simplified_chinese_translation_strings() {
@@ -565,7 +565,7 @@ trait TCARM_Translations_Trait {
             'steps.step3.title' => '提交完成',
             'steps.step4.label' => 'STEP 4',
             'steps.step4.title' => '管理员审核',
-        );
+        ) + self::applicant_access_strings('zh-Hans') + self::attachment_translation_strings('zh-Hans');
     }
 
     private static function default_korean_translation_strings() {
@@ -642,7 +642,7 @@ trait TCARM_Translations_Trait {
             'steps.step3.title' => '제출 완료',
             'steps.step4.label' => 'STEP 4',
             'steps.step4.title' => '관리자 심사',
-        );
+        ) + self::applicant_access_strings('ko') + self::attachment_translation_strings('ko');
     }
 
     private static function default_translation_strings_for_language($language) {
@@ -814,7 +814,9 @@ trait TCARM_Translations_Trait {
             $row = isset($input[$lang]) && is_array($input[$lang]) ? $input[$lang] : array();
             $out[$lang] = isset($current[$lang]) && is_array($current[$lang]) ? $current[$lang] : array();
             foreach ($defaults as $key => $default) {
-                $out[$lang][$key] = array_key_exists($key, $row) ? sanitize_text_field($row[$key]) : '';
+                if (array_key_exists($key, $row)) {
+                    $out[$lang][$key] = $key === 'access.email_body' ? sanitize_textarea_field($row[$key]) : sanitize_text_field($row[$key]);
+                }
             }
         }
         return $out;

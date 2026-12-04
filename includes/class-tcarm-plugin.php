@@ -125,6 +125,8 @@ trait TCARM_Plugin_Core_Trait {
 
     public static function deactivate() {
         self::unschedule_pending_upload_cleanup();
+        wp_clear_scheduled_hook('tcarm_cleanup_applicant_access');
+        wp_unschedule_hook('tcarm_send_applicant_verification');
     }
 
     public function maybe_upgrade() {
@@ -161,7 +163,7 @@ trait TCARM_Plugin_Core_Trait {
         return $errors;
     }
 
-    private function render_consent_items() {
+    private function render_consent_items($values = array()) {
         $items = self::get_consent_items();
         $visible = array();
         foreach ($items as $key => $item) {
@@ -193,7 +195,7 @@ trait TCARM_Plugin_Core_Trait {
                 $html .= '<p class="tcarm-front-agreement-link tcarm-consent-link"><a class="tcarm-front-agreement-link-anchor" href="' . $link_url . '" target="_blank" rel="noopener">' . esc_html($link_text) . '</a></p>';
             }
             if ($show_checkbox) {
-                $html .= '<p class="tcarm-front-agreement-checkbox tcarm-terms tcarm-consent-check"><label><input class="tcarm-front-checkbox tcarm-choice-item" type="checkbox" name="tcarm_consents[' . esc_attr($key) . ']" value="1" data-tcarm-validate="checkbox"' . ($required ? ' required' : '') . '> ' . esc_html($checkbox_text) . '</label></p>';
+                $html .= '<p class="tcarm-front-agreement-checkbox tcarm-terms tcarm-consent-check"><label><input class="tcarm-front-checkbox tcarm-choice-item" type="checkbox" name="tcarm_consents[' . esc_attr($key) . ']" value="1" data-tcarm-validate="checkbox"' . ($required ? ' required' : '') . checked(isset($values[$key]) && $values[$key] === '1', true, false) . '> ' . esc_html($checkbox_text) . '</label></p>';
             }
             $html .= '</div>';
         }
@@ -328,13 +330,86 @@ trait TCARM_Plugin_Core_Trait {
     }
 
     private function check_rate_limit($scope, $identifier, $limit, $seconds) {
-        $identifier = $identifier ? $identifier : 'unknown';
-        $key = 'tcarm_rl_' . md5($scope . '|' . $identifier);
-        $count = (int) get_transient($key);
-        if ($count >= $limit) {
+        global $wpdb;
+        if (!is_int($limit) || !is_int($seconds) || $limit < 1 || $seconds < 1 || $limit > 9999999999) {
             return false;
         }
-        set_transient($key, $count + 1, $seconds);
-        return true;
+        $identifier = $identifier ? $identifier : 'unknown';
+        $key = 'tcarm_rl_' . md5($scope . '|' . $identifier);
+        $name = 'tcarm_rl_state_' . md5($scope . '|' . $identifier);
+        try {
+            // Only this bounded loop may retry a lost CAS. SQL errors never fall back to cache.
+            for ($attempt = 0; $attempt < 8; $attempt++) {
+                $raw = $this->applicant_option_read($name);
+                if ($wpdb->last_error !== '' || ($raw !== null && !is_string($raw))) { return false; }
+                $now = time();
+                if ($raw === null) {
+                    // Read legacy state only before a database counter exists. Never refresh its TTL.
+                    // A cache miss has the same meaning as in the old Transients API path.
+                    $legacy = get_transient($key);
+                    if ($wpdb->last_error !== '') { return false; }
+                    if ($legacy === false) {
+                        $count = 0;
+                    } elseif ((is_int($legacy) && $legacy >= 0) || (is_string($legacy) && preg_match('/\A[0-9]{1,10}\z/D', $legacy))) {
+                        $count = (int) $legacy;
+                    } else {
+                        return false;
+                    }
+                    if ($count >= $limit) {
+                        // A concurrent migration may have installed the authoritative row meanwhile.
+                        $current = $this->applicant_option_read($name);
+                        if ($wpdb->last_error !== '' || ($current !== null && !is_string($current))) { return false; }
+                        if ($current !== null) { continue; }
+                        return false;
+                    }
+                    $next = sprintf('v1|%012d|%010d', time() + $seconds, $count + 1);
+                    $created = $wpdb->query($wpdb->prepare('INSERT IGNORE INTO %i (option_name, option_value, autoload) VALUES (%s, %s, %s)', $wpdb->options, $name, $next, 'no'));
+                    $error = $wpdb->last_error;
+                    $this->applicant_option_forget_cache($name);
+                    if ($error !== '' || ($created !== 0 && $created !== 1)) { return false; }
+                    if ($created === 1) { return true; }
+                    continue;
+                }
+                $record = $this->general_rate_limit_record($raw);
+                if (!$record) { return false; }
+                if ($record['expires'] > $now && $record['count'] >= $limit) { return false; }
+                $count = $record['expires'] <= $now ? 1 : $record['count'] + 1;
+                $next = sprintf('v1|%012d|%010d', $now + $seconds, $count);
+                $changed = $wpdb->query($wpdb->prepare('UPDATE %i SET option_value = %s WHERE option_name = %s AND BINARY option_value = %s', $wpdb->options, $next, $name, $raw));
+                $error = $wpdb->last_error;
+                $this->applicant_option_forget_cache($name);
+                if ($error !== '' || ($changed !== 0 && $changed !== 1)) { return false; }
+                if ($changed === 1) { return true; }
+            }
+        } catch (Throwable $error) {
+            return false;
+        }
+        return false;
+    }
+
+    /** A compact versioned state keeps expiry queryable without host-specific JSON SQL. */
+    private function general_rate_limit_record($raw) {
+        if (!is_string($raw) || !preg_match('/\Av1\|([0-9]{12})\|([0-9]{10})\z/D', $raw, $match) || (int) $match[1] < 1 || (int) $match[2] < 1) {
+            return null;
+        }
+        return array('expires' => (int) $match[1], 'count' => (int) $match[2]);
+    }
+
+    /** Reuse the existing hourly cleanup event; never delete a refreshed counter. */
+    public function cleanup_general_rate_limits() {
+        global $wpdb;
+        try {
+            $rows = $wpdb->get_results($wpdb->prepare('SELECT option_name, option_value FROM %i WHERE option_name LIKE %s AND option_value LIKE %s AND CAST(SUBSTRING(option_value, 4, 12) AS UNSIGNED) <= %d ORDER BY option_name LIMIT 1000', $wpdb->options, $wpdb->esc_like('tcarm_rl_state_') . '%', 'v1|%', time()));
+            if ($wpdb->last_error !== '' || !is_array($rows)) { return; }
+            foreach ($rows as $row) {
+                if (!is_object($row) || !isset($row->option_name, $row->option_value) || !is_string($row->option_name) || !preg_match('/\Atcarm_rl_state_[a-f0-9]{32}\z/D', $row->option_name)) { continue; }
+                $record = $this->general_rate_limit_record($row->option_value);
+                if (!$record || $record['expires'] > time()) { continue; }
+                $this->applicant_option_consume($row->option_name, $row->option_value);
+                if ($wpdb->last_error !== '') { return; }
+            }
+        } catch (Throwable $error) {
+            return;
+        }
     }
 }
